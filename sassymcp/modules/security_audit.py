@@ -6,6 +6,7 @@
 import asyncio
 import hashlib
 import json
+import os
 
 from sassymcp import _platform
 from sassymcp.modules._security import is_sensitive_read_path
@@ -139,18 +140,23 @@ def register(server):
         Surfaces only metadata/ACLs — never file bytes — so the
         sensitive-read denylist does not apply here."""
         # argv form means `path` is a single token (no shell), so no escaping
-        # is needed on POSIX; the PS branch still escapes for its quoted string.
-        safe_path = path.replace("'", "''")
+        # is needed on POSIX. On Windows `path` reaches PowerShell only via
+        # $env: -- never as script text. Doubling ' was not enough: PowerShell
+        # also ends single-quoted strings at U+2018/U+2019/U+201A/U+201B.
+        # -LiteralPath also stops [ ] * ? in a filename acting as wildcards.
+        env = None
+        if _platform.IS_WINDOWS:
+            env = {**os.environ, "SASSYMCP_ACL_PATH": path}
         argv = _platform.pick(
             windows=["powershell.exe", "-NoProfile", "-Command",
-                     f"Get-Acl '{safe_path}' | Format-List"],
+                     "Get-Acl -LiteralPath $env:SASSYMCP_ACL_PATH | Format-List"],
             macos=["ls", "-l", "-e", "-d", "-@", path],
             linux=(["getfacl", path] if _platform.which("getfacl")
                    else ["ls", "-l", "-a", "-d", path]),
             feature="file permissions",
         )
         proc = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            *argv, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
         out = stdout.decode("utf-8", errors="replace").strip()
         return out or stderr.decode("utf-8", errors="replace").strip()

@@ -119,9 +119,26 @@ def _hermes_paths() -> dict[str, Any]:
     }
 
 
+# Every character PowerShell's tokenizer treats as a single quote. Doubling
+# only ASCII ' let "x’; calc; ’" close the string and run code, because
+# U+2018/U+2019/U+201A/U+201B end a single-quoted string too.
+_PS_SINGLE_QUOTES = ("'", "‘", "’", "‚", "‛")
+
+
 def _ps_quote(value: Any) -> str:
-    """Single-quote a value for PowerShell (' is escaped as '')."""
-    return "'" + str(value).replace("'", "''") + "'"
+    """Single-quote a value for PowerShell script text.
+
+    Doubles every single-quote character PowerShell recognises (the same rule
+    as its own CodeGeneration.EscapeSingleQuotedStringContent) and refuses
+    control characters, which have no business in a quoted token and could
+    split a line fed to an interactive session.
+    """
+    s = str(value)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+        raise ValueError("value contains control characters")
+    for q in _PS_SINGLE_QUOTES:
+        s = s.replace(q, q + q)
+    return "'" + s + "'"
 
 
 # ── In-process tool surface for a local model ─────────────────────────
@@ -368,6 +385,10 @@ def register(server):
         next_steps: newline- or semicolon-separated ordered steps.
         start_node: True to actually start the local node.
         """
+        # `channel` is spliced into the PowerShell launch line below; refuse
+        # control characters up front instead of failing mid-handoff.
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in channel):
+            return {"error": "channel must not contain control characters"}
         fb = _netstate.fallback_ready()
         hermes = _hermes_paths()
         st = _netstate.snapshot()

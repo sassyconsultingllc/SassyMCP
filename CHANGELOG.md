@@ -10,6 +10,33 @@ All notable changes to SassyMCP. Newest first. Versions follow semver:
 for new user-visible features, PATCH for fixes that don't move buyer-
 facing surfaces.
 
+## [Unreleased] — Security: PowerShell injection in three Windows tools
+
+**Windows only.** Three tools put caller-supplied text into PowerShell
+script source, where a crafted value could close the string and run
+commands. The tool caller is a language model, so the realistic trigger is
+prompt injection: content the agent reads steering it to send a toast, check
+a file's permissions, or hand off to the offline node with an
+attacker-chosen string. Doubling `'` was not escaping, because PowerShell
+also ends single-quoted strings at `‘ ’ ‚ ‛` (U+2018–U+201B).
+
+- `sassy_toast` (1.0.0–1.21.0): the .NET fallback, which runs whenever the
+  BurntToast module is not installed, had no PowerShell escaping at all, so
+  a plain `'` broke out. The BurntToast path was bypassable with `’`. The
+  title and message now reach PowerShell only through environment
+  variables.
+- `sassy_file_permissions` (1.0.0–1.21.0): `’` in `path` broke out of
+  `Get-Acl '…'`. The path now arrives through `$env:` and is read with
+  `-LiteralPath`.
+- `sassy_offline_handoff` with `start_node=true` (1.14.4–1.21.0): `channel`
+  went into the PowerShell session's launch line. 1.14.4–1.15.2 used
+  unescaped `"…"`, so `$(…)` ran; 1.16.0–1.21.0 doubled only `'`. The
+  quoting helper now doubles every PowerShell quote character, and control
+  characters in `channel` are refused.
+
+macOS and Linux are unaffected: those branches pass arguments without a
+shell.
+
 ## [1.21.0] — 2026-12-09 — Critical OAuth consent fix; hot-swappable Host allowlist
 
 ### Security: OAuth consent always requires operator proof
