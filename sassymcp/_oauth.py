@@ -40,10 +40,29 @@ loaded the consent page via a SameSite=Lax, HttpOnly cookie carrying a
 per-flow secret. A cross-origin auto-submitted form cannot present that
 cookie, so a malicious site cannot forge the approval.
 
-On non-loopback binds the browser is no longer proof of operator
-identity, so the consent form additionally requires an existing
-admin-scoped bearer token (mirrors the ``PRE_AUTH_SECRET`` pattern of
-the ``sassymcp-oauth`` Cloudflare worker).
+Operator proof (every bind, every approval)
+-------------------------------------------
+Reaching the consent page proves nothing about who is looking at it.
+In particular a loopback bind is NOT proof of a local operator: behind
+cloudflared, ngrok, Tailscale Funnel or any reverse proxy every remote
+request arrives from 127.0.0.1, and the proxy may rewrite Host too. (Up
+to 1.21.0 a loopback bind skipped this check, which let anyone who could
+reach the port through a tunnel approve their own client and mint a
+full-power token.)
+
+So Approve always requires one of:
+
+* the request's one-time **approval code** — printed to the server
+  console / log (WARNING level) when the request is created, never sent
+  to the browser. Only someone who can see the server's output, i.e. the
+  operator, can type it. Wrong codes count against the request; after
+  ``_MAX_APPROVAL_ATTEMPTS`` it is discarded and the client must start
+  over with a fresh code.
+* an existing **admin-scoped bearer token** (mirrors the
+  ``PRE_AUTH_SECRET`` pattern of the ``sassymcp-oauth`` Cloudflare
+  worker).
+
+Deny needs no proof: it grants nothing.
 
 Storage
 -------
@@ -103,6 +122,24 @@ _REFRESH_LIFETIME = 30 * 86400  # refresh tokens: 30 days
 _CONSENT_TTL = 600  # pending consent requests: 10 minutes
 _CONSENT_COOKIE = "sassy_oauth_consent"
 _MAX_REDIRECT_URIS = 10
+
+# One-time approval codes: 8 symbols from a 30-letter alphabet without
+# look-alikes (no 0/O, 1/I/L, U) = ~39 bits. Combined with the per-request
+# attempt cap below, guessing is hopeless, and every request an attacker
+# opens prints a fresh code to the operator's console (noisy by design).
+_APPROVAL_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"
+_APPROVAL_CODE_LEN = 8
+_MAX_APPROVAL_ATTEMPTS = 5
+
+
+def _new_approval_code() -> str:
+    raw = "".join(secrets.choice(_APPROVAL_ALPHABET) for _ in range(_APPROVAL_CODE_LEN))
+    return f"{raw[:4]}-{raw[4:]}"
+
+
+def _normalize_approval_code(value: str) -> bytes:
+    """Uppercase, drop separators/whitespace; bytes for compare_digest."""
+    return "".join(ch for ch in value.upper() if ch.isascii() and ch.isalnum()).encode()
 
 
 class _OAuthStore:
@@ -278,9 +315,23 @@ class SassyOAuthProvider(
             "resource": params.resource,
             "redirect_uri_provided_explicitly": params.redirect_uri_provided_explicitly,
             "csrf_secret": secrets.token_urlsafe(24),
+            "approval_code": _new_approval_code(),
+            "failed_attempts": 0,
             "created_at": time.time(),
         }
         self._purge_expired()
+        # Out-of-band channel to the operator: the code goes to the server
+        # console/log only, never into any HTTP response. !r keeps an
+        # attacker-chosen client_name/redirect from forging log lines.
+        logger.warning(
+            "OAuth sign-in request from client %r (redirect %r). "
+            "Approval code: %s (valid %d min). Enter it on the consent page "
+            "ONLY if you started this sign-in yourself.",
+            client.client_name or client.client_id,
+            str(params.redirect_uri),
+            self._pending[request_id]["approval_code"],
+            _CONSENT_TTL // 60,
+        )
         return f"{self._issuer}/oauth/consent?request_id={request_id}"
 
     async def load_authorization_code(
@@ -416,7 +467,7 @@ padding:2px 6px;border-radius:4px;word-break:break-all;font-size:13px}
 .row{display:flex;gap:12px;margin-top:20px}
 button{flex:1;padding:12px;border-radius:8px;border:0;font-size:16px;cursor:pointer}
 .approve{background:#1f7a3d;color:#fff}.deny{background:#3a3f47;color:#e8eaed}
-input[type=password]{width:100%;padding:10px;border-radius:8px;border:1px solid #2c313a;
+input[type=password],input[type=text]{width:100%;padding:10px;border-radius:8px;border:1px solid #2c313a;
 background:#262b34;color:#e8eaed;margin-top:8px;box-sizing:border-box}
 label{font-size:14px;color:#b9bec7}
 """
@@ -429,19 +480,19 @@ def _consent_page(
     redirect_uri: str,
     scopes: list[str],
     request_id: str,
-    needs_operator_token: bool,
     error: str | None = None,
 ) -> str:
     scope_text = ", ".join(scopes) if scopes else "(no scopes requested)"
-    token_field = ""
-    if needs_operator_token:
-        token_field = (
-            "<p><label>This server is bound to a non-loopback address, so please "
-            "confirm you are the operator by pasting an <strong>admin-scoped</strong> "
-            "bearer token:<input type=\"password\" name=\"operator_token\" "
-            "autocomplete=\"off\"></label></p>"
-        )
-    err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+    token_field = (
+        "<p><label>Approval code — printed in the SassyMCP server console / log "
+        "for this sign-in (looks like <code>ABCD-EFGH</code>):"
+        "<input type=\"text\" name=\"approval_code\" autocomplete=\"off\" "
+        "autocapitalize=\"characters\" spellcheck=\"false\" autofocus></label></p>"
+        "<details><summary>Or paste an admin-scoped bearer token instead</summary>"
+        "<p><label>Admin bearer token:<input type=\"password\" name=\"operator_token\" "
+        "autocomplete=\"off\"></label></p></details>"
+    )
+    err =f'<p class="err">{html.escape(error)}</p>' if error else ""
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Authorize application — SassyMCP</title>
 <style>{_CONSENT_CSS}</style></head>
@@ -454,9 +505,10 @@ def _consent_page(
 <p>After approval, the authorization code will be sent to:<br>
 <code>{html.escape(redirect_uri)}</code></p>
 <p class="warn">Only approve applications you trust. If you do not recognize the
-address above, click Deny — approving sends a login code to that address.</p>
-{token_field}
+address above, click Deny — approving sends a login code to that address.
+If you did not start this sign-in yourself, click Deny.</p>
 <form method="post" action="/oauth/consent">
+{token_field}
 <input type="hidden" name="request_id" value="{html.escape(request_id)}">
 <div class="row">
 <button class="approve" type="submit" name="decision" value="approve">Approve</button>
@@ -474,10 +526,27 @@ def _error_page(message: str) -> str:
 </div></body></html>"""
 
 
-def create_consent_routes(
-    provider: SassyOAuthProvider, *, host_is_loopback: bool
-) -> list[Route]:
-    """Build the ``/oauth/consent`` GET/POST routes for operator approval."""
+async def _operator_proof_ok(provider: SassyOAuthProvider, form, pending: dict) -> bool:
+    """True iff the form carries this request's approval code or an admin token."""
+    code_in = _normalize_approval_code(str(form.get("approval_code", "")))
+    if code_in and hmac.compare_digest(
+        code_in, _normalize_approval_code(pending["approval_code"])
+    ):
+        return True
+    op_token = str(form.get("operator_token", "")).strip()
+    if op_token:
+        access = await provider._verifier.verify_token(op_token)
+        if access is not None and "admin" in (access.scopes or []):
+            return True
+    return False
+
+
+def create_consent_routes(provider: SassyOAuthProvider) -> list[Route]:
+    """Build the ``/oauth/consent`` GET/POST routes for operator approval.
+
+    Approval always requires operator proof (approval code or admin token),
+    whatever the bind address — see the module docstring.
+    """
 
     async def consent_get(request: Request) -> Response:
         request_id = request.query_params.get("request_id", "")
@@ -495,7 +564,6 @@ def create_consent_routes(
                 redirect_uri=pending["redirect_uri"],
                 scopes=pending["scopes"],
                 request_id=request_id,
-                needs_operator_token=not host_is_loopback,
             )
         )
         # Bind the approval to the browser session that loaded this page:
@@ -538,7 +606,6 @@ def create_consent_routes(
                     redirect_uri=pending["redirect_uri"],
                     scopes=pending["scopes"],
                     request_id=request_id,
-                    needs_operator_token=not host_is_loopback,
                     error=error,
                 ),
                 status_code=status,
@@ -553,21 +620,35 @@ def create_consent_routes(
             )
             return resp
 
-        if not host_is_loopback:
-            op_token = str(form.get("operator_token", ""))
-            access = await provider._verifier.verify_token(op_token) if op_token else None
-            if access is None or "admin" not in (access.scopes or []):
-                return await rerender(
-                    "An admin-scoped bearer token is required to approve on a "
-                    "non-loopback bind."
+        approve = str(form.get("decision", "")) == "approve"
+        if approve and not await _operator_proof_ok(provider, form, pending):
+            pending["failed_attempts"] = pending.get("failed_attempts", 0) + 1
+            if pending["failed_attempts"] >= _MAX_APPROVAL_ATTEMPTS:
+                provider._pop_pending(request_id)
+                logger.warning(
+                    "OAuth consent for client %r discarded after %d wrong "
+                    "approval attempts.",
+                    pending["client_id"],
+                    pending["failed_attempts"],
                 )
+                return HTMLResponse(
+                    _error_page(
+                        "Too many wrong approval codes. This sign-in was "
+                        "cancelled; start it again from your client."
+                    ),
+                    status_code=403,
+                )
+            return await rerender(
+                "Enter the approval code printed in the SassyMCP server "
+                "console / log for this sign-in (or an admin bearer token)."
+            )
 
         # Consume the flow: one decision per authorization request.
         provider._pop_pending(request_id)
         redirect_uri = pending["redirect_uri"]
         state = pending["state"]
 
-        if str(form.get("decision", "")) != "approve":
+        if not approve:
             url = construct_redirect_uri(
                 redirect_uri, error="access_denied", state=state
             )

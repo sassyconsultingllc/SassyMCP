@@ -2011,11 +2011,10 @@ def main():
         if _OAUTH_PROVIDER is not None:
             from sassymcp._oauth import create_consent_routes
 
-            app.routes.extend(
-                create_consent_routes(
-                    _OAUTH_PROVIDER, host_is_loopback=host_is_loopback
-                )
-            )
+            # Approval always needs operator proof (approval code from the
+            # console/log, or an admin token) — never inferred from a
+            # loopback bind, which a tunnel/reverse proxy makes meaningless.
+            app.routes.extend(create_consent_routes(_OAUTH_PROVIDER))
 
         uvicorn_kwargs = {"host": args.host, "port": args.port, "log_level": "info"}
 

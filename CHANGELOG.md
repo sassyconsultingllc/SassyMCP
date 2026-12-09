@@ -10,6 +10,32 @@ All notable changes to SassyMCP. Newest first. Versions follow semver:
 for new user-visible features, PATCH for fixes that don't move buyer-
 facing surfaces.
 
+## [Unreleased] — Security: OAuth consent always requires operator proof
+
+**Critical fix — upgrade if you expose SassyMCP through a tunnel or reverse
+proxy.** Affects 1.18.0 through 1.21.0 when the built-in OAuth server is
+active (bearer auth on, `SASSYMCP_OAUTH_ISSUER` *not* set) and the server
+is bound to loopback but reachable through cloudflared, ngrok, Tailscale
+Funnel, nginx or similar — the default `start-tunnel.bat` layout without
+the `sassymcp-oauth` worker. The consent screen treated a loopback bind as
+proof that the person approving was the local operator; through a tunnel
+every visitor arrives from 127.0.0.1, so a remote party could approve its
+own client and obtain a working bearer token without any credentials.
+Setups with `SASSYMCP_OAUTH_ISSUER` pointing at the `sassymcp-oauth`
+worker, or with the server unreachable from other machines, were not
+exposed.
+
+- Approve on `/oauth/consent` now always requires either the request's
+  one-time **approval code** — printed to the server console / log when
+  the sign-in starts, never sent to the browser — or an admin-scoped
+  bearer token, on every bind address.
+- Five wrong codes discard the request; the client must start over.
+- Deny still needs no proof.
+- If you ran an affected setup, review `~/.sassymcp/oauth.json` for
+  clients you don't recognise, revoke unknown entries in `tokens.json`
+  (entries carrying an `oauth_grant` tag were issued via OAuth), and
+  rotate your static token.
+
 ## [1.21.0] — 2026-11-22 — Hot-swappable Host allowlist (no-restart tunnel hostnames)
 
 A Cloudflare *quick* tunnel mints a random `*.trycloudflare.com`

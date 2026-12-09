@@ -250,6 +250,11 @@ exchange, refresh rotation, and revocation) that activates automatically
 on loopback-HTTP or any-HTTPS binds. If your client can reach the
 server's bind address directly, you don't need anything below — point
 the client at it and approve each grant on the operator consent screen.
+Approving needs the one-time **approval code** the server prints to its
+console / log for that sign-in (or an admin-scoped bearer token): being
+able to load the consent page is not proof you're the operator, least of
+all through a tunnel, where every visitor looks like 127.0.0.1. Never
+approve a sign-in you didn't start.
 
 The bare-bones setup above issues a static bearer token that *you* paste
 into each client. That works for personal use; it doesn't work for

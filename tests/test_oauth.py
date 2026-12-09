@@ -48,7 +48,7 @@ def provider(oauth_isolation):
     return prov, verifier
 
 
-def make_client(prov, host_is_loopback=True):
+def make_client(prov):
     from mcp.server.auth.routes import create_auth_routes
     from mcp.server.auth.settings import (
         AuthSettings,
@@ -77,8 +77,15 @@ def make_client(prov, host_is_loopback=True):
         auth.client_registration_options,
         auth.revocation_options,
     )
-    routes += create_consent_routes(prov, host_is_loopback=host_is_loopback)
-    return TestClient(Starlette(routes=routes))
+    routes += create_consent_routes(prov)
+    client = TestClient(Starlette(routes=routes))
+    client.oauth_provider = prov  # lets helpers read the console-only approval code
+    return client
+
+
+def _approval_code(http, request_id):
+    """The code the server prints to its console/log (operator's view)."""
+    return http.oauth_provider._pending[request_id]["approval_code"]
 
 
 @pytest.fixture
@@ -132,6 +139,8 @@ def _approve(http, request_id, decision="approve", extra=None):
     r = http.get("/oauth/consent", params={"request_id": request_id})
     assert r.status_code == 200, r.text
     data = {"request_id": request_id, "decision": decision}
+    if extra is None and decision == "approve":
+        extra = {"approval_code": _approval_code(http, request_id)}
     data.update(extra or {})
     r = http.post("/oauth/consent", data=data, follow_redirects=False)
     assert r.status_code == 302, r.text
@@ -462,18 +471,19 @@ def test_cross_client_revoke_denied(http, provider):
     assert _verify(provider, tok["access_token"]) is not None
 
 
-# -- non-loopback consent gate -------------------------------------------
-def test_non_loopback_consent_requires_admin_token(provider):
+# -- operator proof gate (every bind) -------------------------------------
+def test_consent_requires_operator_proof(provider):
     prov, verifier = provider
-    http = make_client(prov, host_is_loopback=False)
+    http = make_client(prov)
     reg = _register(http)
     _, challenge = _pkce()
     rid = _request_id(http, reg["client_id"], challenge)
 
-    # page asks for the operator token
+    # page asks for the approval code (and offers the admin-token route)
     r = http.get("/oauth/consent", params={"request_id": rid})
     assert r.status_code == 200
-    assert "operator_token" in r.text or "operator" in r.text
+    assert 'name="approval_code"' in r.text
+    assert 'name="operator_token"' in r.text
 
     # no token -> 403, flow stays alive
     r = http.post(
@@ -502,6 +512,122 @@ def test_non_loopback_consent_requires_admin_token(provider):
     )
     assert r.status_code == 302
     assert "code=" in r.headers["location"]
+
+
+def test_regression_tunnel_self_approval_refused(provider):
+    """PoC from the 2026-12-08 audit: a remote visitor arriving through a
+    tunnel (loopback bind, public Host header) registers a client, walks
+    /authorize -> /oauth/consent and approves it themselves. Before the fix
+    this minted a full-power token with no operator involvement."""
+    prov, _ = provider
+    http = make_client(prov)
+    public = {"Host": "mcp.victim-example.tld"}
+    r = http.post(
+        "/register",
+        headers=public,
+        json={
+            "redirect_uris": ["https://attacker.example/cb"],
+            "client_name": "Totally Claude",
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    assert r.status_code == 201, r.text
+    cid = r.json()["client_id"]
+    _, challenge = _pkce()
+    r = http.get(
+        "/authorize",
+        headers=public,
+        params={
+            "client_id": cid,
+            "response_type": "code",
+            "redirect_uri": "https://attacker.example/cb",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "s1",
+        },
+        follow_redirects=False,
+    )
+    assert r.status_code == 302
+    rid = parse_qs(urlparse(r.headers["location"]).query)["request_id"][0]
+
+    r = http.get("/oauth/consent", headers=public, params={"request_id": rid})
+    assert r.status_code == 200
+    assert _approval_code(http, rid) not in r.text  # code never reaches the browser
+
+    r = http.post(
+        "/oauth/consent",
+        headers=public,
+        data={"request_id": rid, "decision": "approve"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 403
+    assert "location" not in r.headers
+    assert prov._codes == {}  # no authorization code was minted
+
+
+def test_approval_code_case_and_separator_insensitive(http):
+    reg = _register(http)
+    _, challenge = _pkce()
+    rid = _request_id(http, reg["client_id"], challenge)
+    typed = _approval_code(http, rid).replace("-", " ").lower()
+    loc = _approve(http, rid, extra={"approval_code": typed})
+    assert "code=" in loc
+
+
+def test_approval_code_is_bound_to_its_request(http):
+    reg = _register(http)
+    _, challenge = _pkce()
+    rid_a = _request_id(http, reg["client_id"], challenge)
+    rid_b = _request_id(http, reg["client_id"], challenge)
+    code_a = _approval_code(http, rid_a)
+    http.get("/oauth/consent", params={"request_id": rid_b})
+    r = http.post(
+        "/oauth/consent",
+        data={"request_id": rid_b, "decision": "approve", "approval_code": code_a},
+        follow_redirects=False,
+    )
+    assert r.status_code == 403
+
+
+def test_wrong_approval_codes_discard_request(http):
+    from sassymcp._oauth import _MAX_APPROVAL_ATTEMPTS
+
+    reg = _register(http)
+    _, challenge = _pkce()
+    rid = _request_id(http, reg["client_id"], challenge)
+    good = _approval_code(http, rid)
+    http.get("/oauth/consent", params={"request_id": rid})
+    for i in range(_MAX_APPROVAL_ATTEMPTS):
+        r = http.post(
+            "/oauth/consent",
+            data={"request_id": rid, "decision": "approve", "approval_code": "AAAA-AAAA"},
+            follow_redirects=False,
+        )
+        assert r.status_code == 403
+    # Request is gone: even the right code no longer works.
+    r = http.post(
+        "/oauth/consent",
+        data={"request_id": rid, "decision": "approve", "approval_code": good},
+        follow_redirects=False,
+    )
+    assert r.status_code == 400
+    assert http.oauth_provider._codes == {}
+
+
+def test_approval_code_logged_for_operator_only(provider, caplog):
+    import logging
+
+    prov, _ = provider
+    http = make_client(prov)
+    reg = _register(http, client_name="evil\nFAKE LOG LINE")
+    _, challenge = _pkce()
+    with caplog.at_level(logging.WARNING, logger="sassymcp.oauth"):
+        rid = _request_id(http, reg["client_id"], challenge)
+    code = _approval_code(http, rid)
+    msgs = [rec.getMessage() for rec in caplog.records if rec.name == "sassymcp.oauth"]
+    assert any(code in m for m in msgs)
+    # attacker-chosen client_name cannot inject a raw newline into the log
+    assert not any("\nFAKE LOG LINE" in m for m in msgs)
 
 
 # -- fail-closed ----------------------------------------------------------
