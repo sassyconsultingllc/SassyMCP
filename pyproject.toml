@@ -23,10 +23,10 @@ classifiers = [
 ]
 
 dependencies = [
-    "mcp>=1.28.1,<2.0.0",
+    "mcp>=1.30.0,<2.0.0",
     "psutil>=5.9.0",
     "pyautogui>=0.9.54",
-    "pillow>=12.3.0",
+    "pillow>=13.0.0",
     "uvicorn>=0.30.0",
     "cryptography>=50.0.0",
     "httpx>=0.27.0",
@@ -143,7 +143,10 @@ only-include = [
 # reads files outside secrets_dir and bypasses secrets_dir_max_size
 # (Dependabot #38, GHSA medium). It's not a direct dependency, so constrain
 # the resolution floor rather than adding it to [project].dependencies.
-constraint-dependencies = ["pydantic-settings>=2.14.2"]
+# Security floors for transitive deps (pip-audit, 2026-12-11):
+#   pyjwt (via mcp auth): 16 advisories fixed in 2.14/2.15
+#   anyio: GHSA-82r6-8w77-94w6, GHSA-5p39-cfhj-2xmp; certifi: GHSA-6q48-6c7w-9gw2
+constraint-dependencies = ["pydantic-settings>=2.14.2", "pyjwt>=2.15.0", "anyio>=4.14.2", "certifi>=2026.10.18"]
 
 [tool.pytest.ini_options]
 markers = [

@@ -102,23 +102,29 @@ class MemoryStore:
                priority: str = "", limit: int = 20) -> list[dict]:
         conditions = []
         params = []
+
+        def _esc(v: str) -> str:
+            # '%' and '_' in user text are literals, not wildcards
+            return v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
         if query:
-            conditions.append("(key LIKE ? OR value LIKE ?)")
-            params.extend([f"%{query}%", f"%{query}%"])
+            conditions.append("(key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\')")
+            params.extend([f"%{_esc(query)}%", f"%{_esc(query)}%"])
         if tags:
             for tag in tags:
-                conditions.append("tags LIKE ?")
-                params.append(f"%{tag}%")
+                # exact tag membership: "tls" must not match "tls-old" or "mtls"
+                conditions.append("(',' || tags || ',') LIKE ? ESCAPE '\\'")
+                params.append(f"%,{_esc(tag)},%")
         if project:
-            conditions.append("project LIKE ?")
-            params.append(f"%{project}%")
+            conditions.append("project LIKE ? ESCAPE '\\'")
+            params.append(f"%{_esc(project)}%")
         if priority:
             conditions.append("priority=?")
             params.append(priority)
 
         where = " AND ".join(conditions) if conditions else "1=1"
         with closing(_open()) as conn:
-            rows = conn.execute(
+            rows = conn.execute(  # nosec B608 - {where} is built from fixed fragments; values are bound
                 f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC LIMIT ?",
                 params + [limit]).fetchall()
         return [dict(r) for r in rows]
