@@ -1,6 +1,5 @@
-// Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-// Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-// CodeMark: SCLLC1-Projects-KNJJPZ3ID6NV
+// Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+// SPDX-License-Identifier: Apache-2.0
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { resolve } from "path";

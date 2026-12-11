@@ -1,8 +1,5 @@
 {
-  "_codemark": "SCLLC1-SassyMCP-Z4MK45S25A0U",
-  "_copyright": "Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.",
-  "_notice": "Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.",
-  "description": "SassyMCP remote policy worker \u2014 the vendor-side half of the split architecture. Evaluates tool-call policy against LemonSqueezy license state.",
+  "description": "SassyMCP remote policy worker — the vendor-side half of the split architecture. Evaluates tool-call policy against LemonSqueezy license state.",
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260702.1",
     "typescript": "^5.6.0",
@@ -17,5 +14,6 @@
     "test": "vitest run"
   },
   "type": "module",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "license": "Apache-2.0"
 }

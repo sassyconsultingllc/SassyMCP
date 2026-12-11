@@ -1,6 +1,6 @@
 #!/bin/sh
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 # ══════════════════════════════════════════════════════════════
 #  SassyMCP — Local Stdio Mode (Claude Desktop direct pipe)
 #  No network exposure. Safest mode. POSIX twin of start-local.bat.

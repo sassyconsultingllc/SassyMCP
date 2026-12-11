@@ -1,7 +1,6 @@
 <!--
-   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-   Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-   CodeMark: SCLLC1-SassyMCP-DG3NQEANUU62
+   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+   SPDX-License-Identifier: Apache-2.0
 -->
 ```json
 {"severity":"critical","category":"SECURITY","file":"sassymcp/modules/audit.py","symbol":"log_tool_call","issue":"Sensitive arguments are logged without redaction, potentially leaking secrets","why":"Logs are written to $SASSYMCP_HOME/audit.log and audit.jsonl; if a tool receives passwords, tokens, or private keys they are stored in plaintext and could be read by any user with read access","fix":"Add a secret‑masking step before logging (e.g. regex‑based detection of common secret patterns) or allow callers to flag sensitive fields; truncate or replace such values with placeholders","confidence":0.95}

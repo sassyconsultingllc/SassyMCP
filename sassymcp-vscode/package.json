@@ -125,5 +125,5 @@
     "type": "git",
     "url": "https://github.com/sassyconsultingllc/SassyMCP"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }

@@ -1,7 +1,6 @@
 <!--
-   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-   Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-   CodeMark: SCLLC1-SassyMCP-4TMBKYZGMQTB
+   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+   SPDX-License-Identifier: Apache-2.0
 -->
 # Changelog
 
@@ -9,6 +8,20 @@ All notable changes to SassyMCP. Newest first. Versions follow semver:
 `MAJOR.MINOR.PATCH` — MAJOR for breaking config / API changes, MINOR
 for new user-visible features, PATCH for fixes that don't move buyer-
 facing surfaces.
+
+## [Unreleased]
+
+### Licensing: SassyMCP is now Apache-2.0
+
+* Relicensed from the SassyMCP License v2.0 (free for personal use,
+  commercial use licensed) to the Apache License 2.0. Commercial use no
+  longer requires a license. Added `NOTICE`; `LICENSING.md` rewritten.
+* Source headers now carry `SPDX-License-Identifier: Apache-2.0`; the
+  CodeMark watermark comments and CMI notices are removed.
+* Supporter licenses stay available and remain label-only. Existing
+  commercial seats carry over as business supporter seats.
+* Packaging metadata updated: PyPI `license = "Apache-2.0"` (PEP 639,
+  `hatchling>=1.27`), MCPB manifest, VS Code extension.
 
 ## [1.21.0] — 2026-12-09 — Critical OAuth consent fix; hot-swappable Host allowlist
 

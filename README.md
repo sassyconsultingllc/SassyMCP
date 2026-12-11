@@ -1,7 +1,6 @@
 <!--
-   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-   Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-   CodeMark: SCLLC1-SassyMCP-HQ73WJ6U2BIV
+   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+   SPDX-License-Identifier: Apache-2.0
 -->
 <!-- mcp-name: io.github.sassyconsultingllc/sassymcp -->
 # SassyMCP
@@ -10,7 +9,7 @@
 
 **278 tools | 39 modules | 18 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
 
-*Last updated: 2026-11-08 — v1.18.0 | free for personal use, every tool included; [commercial license](LICENSING.md) for work*
+*Last updated: 2026-11-08 — v1.18.0 | Apache-2.0, every tool included*
 
 Compatible with Claude Desktop, Grok Desktop, Cursor, Windsurf, and any MCP client.
 
@@ -54,21 +53,13 @@ SassyMCP replaces **75+ individual MCP servers** — including [Desktop Commande
 
 ## Licensing
 
-**Free for personal use. Commercial use needs a license.** Everyone runs the same build with every tool group unlocked and no key required. There is no free/pro split, no gated groups, and no crippled demo; the 278 tools in the module table below are the product, out of the box. What a commercial license changes is your *right to use it for work*, not which features you get.
+**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 278 tools; there is no free/pro split and nothing is gated.
 
-| Your situation | What you need |
-|---|---|
-| Personal projects, learning, hobby automation, coursework | Free |
-| Trying it at work to decide | Free for 30 days |
-| Using it in your job, on client work, or across a team | [Commercial license](https://sassyconsultingllc.com/store), one seat per person |
+Apache-2.0 also gives you an explicit patent grant from the contributors, and asks that redistributions keep the [LICENSE](LICENSE) and [NOTICE](NOTICE) files. Plain-English details are in [LICENSING.md](LICENSING.md).
 
-The full plain-English terms, including what counts as commercial use, are in [LICENSING.md](LICENSING.md). The binding text is [LICENSE](LICENSE).
+**Supporting development (optional):** if SassyMCP saves you or your team time, you can buy a one-time supporter or business supporter license through [LemonSqueezy](https://sassyconsultingllc.com/store). It records a supporter badge in the startup banner, control panel, and VS Code cockpit. It unlocks nothing and isn't required for any use. Refunds revoke the badge automatically.
 
-**It's not open source.** The source is public so you can read and audit what runs on your machine, but you may not redistribute it, sell it, or host it as a service for others.
-
-**Supporter licenses (optional):** individuals who want to fund development can buy a one-time supporter license through [LemonSqueezy](https://sassyconsultingllc.com/store). It records a supporter badge in the startup banner, control panel, and VS Code cockpit and unlocks nothing, because nothing is locked. **A supporter license does not cover commercial use.** Refunds revoke the badge automatically.
-
-**Activation flow (commercial and supporter keys):**
+**Activation flow (supporter keys):**
 1. Purchase at `https://sassyconsultingllc.com/store` — LemonSqueezy emails you a key (`XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`).
 2. Activate from your AI agent: `sassy_setup_license action=activate key=...`
 3. Or from a terminal: `sassymcp.exe setup` opens the interactive menu.
@@ -463,10 +454,9 @@ No MSI is published by CI — `build-msi.ps1` exists for manual MSI builds (WiX 
 There is no separate "licensed download" and nothing to unlock — everyone runs
 the same fully-unlocked binary from the
 [GitHub releases](https://github.com/sassyconsultingllc/SassyMCP/releases/latest).
-Personal use needs no key. If you use SassyMCP for work, buy a commercial
-license (or, as an individual, an optional supporter license) at
-**[sassyconsultingllc.com/store](https://sassyconsultingllc.com/store)** and
-activate it to register your seat ([what counts as commercial use](LICENSING.md)):
+No key is needed for any use. If you buy an optional supporter license at
+**[sassyconsultingllc.com/store](https://sassyconsultingllc.com/store)**,
+activate it to register your seat and show the supporter badge:
 
 ```powershell
 # from your AI agent:
@@ -751,6 +741,6 @@ If `pwsh` is installed, `shell="powershell"` runs PowerShell 7 on Linux and macO
 
 ## License
 
-Free for personal and educational use; commercial use requires a license. Source-available, not open source. See [LICENSING.md](LICENSING.md) for the plain-English terms and [LICENSE](LICENSE) for the binding text.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) and [LICENSING.md](LICENSING.md).
 
-Copyright (c) 2026 Sassy Consulting LLC. All rights reserved.
+Copyright (c) 2026 Shane Smith / Sassy Consulting LLC

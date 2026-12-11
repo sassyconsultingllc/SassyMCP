@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-Projects-FAP5A3TWR6X4
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """Overlay entry point. Tk runs on the main thread; the tray (daemon thread) and
 the global hotkey marshal commands through a queue the Tk loop drains — tkinter
 is not thread-safe, so nothing else touches it directly."""
