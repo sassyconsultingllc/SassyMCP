@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-YRKBF4XKWDMT
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """SassyMCP Smart Tool Loader v1.0 — Production + Nuclear features.
 
 Tracks which tools are actually called, scores them, and enables

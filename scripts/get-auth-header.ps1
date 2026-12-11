@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-WBVO5DVBZQ6N
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 # Build the MCP auth header value from env var
 $t = [Environment]::GetEnvironmentVariable("SASSYMCP_AUTH_TOKEN", "User")
 if (-not $t) { $t = $env:SASSYMCP_AUTH_TOKEN }

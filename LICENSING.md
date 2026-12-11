@@ -1,53 +1,36 @@
-**SassyMCP is free for personal use. Using it for work needs a commercial license.**
+**SassyMCP is open source under the Apache License 2.0.**
 
-Everyone gets the same build with all 278 tools. There is no crippled free tier and no feature unlock; the only difference between free and paid is whether you're allowed to use it commercially.
+Everyone gets the same build with all 278 tools. Nothing is gated, nothing is held back for a paid tier, and you don't need a key for anything.
 
 This page explains the terms in plain English. The binding text is [`LICENSE`](LICENSE); if this page and the license ever disagree, the license wins.
 
-## Do I need to pay?
+## What you can do
 
-| Your situation | What you need |
-|---|---|
-| Personal laptop, side projects, home automation, learning | **Free** |
-| Student or teacher using it for coursework or teaching | **Free** |
-| Contributing to an open source project in your spare time | **Free** |
-| Trying it out at work to decide whether to buy | **Free for 30 days** |
-| Using it in your job, even on your own laptop | **Commercial license** |
-| Freelancer or contractor using it on client work | **Commercial license** |
-| Company rolling it out to a team | **Commercial license**, one seat per person |
-| Running SassyMCP as a hosted service for other people | **Not permitted** without a separate written agreement |
+- Use it for anything: personal projects, your job, client work, inside a company, in a product you sell.
+- Read, audit, and modify the source.
+- Redistribute it, modified or not, including as part of something else.
+- Host it as a service.
 
-**The rule of thumb:** if you're getting paid for the work SassyMCP helps you do, or an organization is using it, that's commercial use.
+## What you need to do
 
-## Buying a commercial license
+- Keep the [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) files with any copy you redistribute.
+- Mark files you changed as changed.
+- Don't use the Sassy Consulting or SassyMCP names to imply endorsement of your fork. Apache-2.0 doesn't grant trademark rights.
 
-Buy at [sassyconsultingllc.com/store](https://sassyconsultingllc.com/store). For teams, volume pricing, or invoicing, email **info@sassyconsultingllc.com**.
-
-The 30-day evaluation needs no key and no sign-up. Install it and use it at work while you decide.
-
-## Supporter license vs. commercial license
-
-The optional **supporter license** is a tip for individuals who want to fund development. It shows a supporter badge and unlocks nothing, because nothing is locked. **It does not cover commercial use.** If you use SassyMCP for work, you need a commercial license.
-
-## Is SassyMCP open source?
-
-No. The source is public on GitHub so you can read and audit what it does on your machine, which matters for a tool that runs shell commands and controls devices. But the license is proprietary:
-
-- **You can:** read the source, audit it, and modify it for your own personal use.
-- **You can't:** redistribute it, sell it, publish modified versions, host it as a service for others, or build a competing product from the source.
-
-## The security and automation tools
-
-SassyMCP includes network scanning, security auditing, device control, and remote execution. Use those only on systems, networks, and devices you own or are explicitly authorized to test or control.
+Apache-2.0 also includes an explicit patent license from contributors, and terminates it for anyone who sues claiming the software infringes their patents.
 
 ## No warranty
 
-SassyMCP runs commands, edits files, and controls devices at the direction of AI models. Its safety features (delete interception, sensitive-screen detection, protected paths, audit log) are real and on by default. They reduce risk; they don't eliminate it. Keep backups and review what your agent does. The full disclaimer is in sections 10–11 of the [`LICENSE`](LICENSE).
+SassyMCP runs shell commands, edits files, and controls devices on your behalf. Its guardrails (protected paths, destructive-command interception, the permission policy) reduce risk; they don't eliminate it. The software is provided as-is, without warranty; see sections 7 and 8 of the license.
 
-## Earlier versions
+## Supporting development
 
-Releases before 2026-11-08 were distributed under the older "SassyMCP Proprietary License." The version of the license that came with your copy is the one that applies to it.
+The optional supporter licenses at [sassyconsultingllc.com/store](https://sassyconsultingllc.com/store) are a way to fund development. They show a supporter badge and unlock nothing, because nothing is locked. They are never required for any use, commercial or otherwise.
 
----
+## Earlier releases
 
-Questions: **info@sassyconsultingllc.com**
+Releases up to and including v1.21.0 were published under the SassyMCP License v2.0 (free for personal use, commercial use licensed). Anyone who bought a commercial seat under those terms keeps it as a supporter seat; nothing more is needed. Code from those releases that also appears in later releases is available under Apache-2.0 from those later releases onward.
+
+## Contributing
+
+Contributions are accepted under Apache-2.0 (inbound = outbound, per section 5 of the license).
