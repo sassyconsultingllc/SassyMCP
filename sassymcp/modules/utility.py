@@ -17,6 +17,8 @@ from typing import Any
 from sassymcp import _platform
 from sassymcp.modules import audit as _audit
 from sassymcp.modules._security import (
+    safe_async_client,
+    safe_urlopen,
     is_sensitive_read_path,
     validate_url as _validate_url,
 )
@@ -536,7 +538,7 @@ def register(server):
             }
 
         try:
-            import httpx
+            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
         except ImportError:
             # Fallback to urllib
             import urllib.error
@@ -553,7 +555,7 @@ def register(server):
                 # wedging every other session for up to `timeout_seconds`. Do the
                 # connect AND the read on a worker thread.
                 def _blocking_fetch() -> dict:
-                    with urllib.request.urlopen(req, data=data, timeout=timeout_seconds) as resp:
+                    with safe_urlopen(req, data=data, timeout=timeout_seconds) as resp:
                         return {
                             "status": resp.status,
                             "headers": dict(resp.headers),
@@ -570,7 +572,7 @@ def register(server):
 
         try:
             hdrs = json.loads(headers) if headers else {}
-            async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as client:
+            async with safe_async_client(timeout=timeout_seconds, follow_redirects=True) as client:
                 resp = await client.request(
                     method.upper(), url,
                     headers=hdrs,
@@ -604,8 +606,8 @@ def register(server):
         results = []
 
         try:
-            import httpx
-            async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
+            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
+            async with safe_async_client(timeout=5, follow_redirects=True) as client:
                 for url in url_list:
                     ok, err = _validate_url(url)
                     if not ok:
@@ -631,7 +633,7 @@ def register(server):
                     # Blocking urlopen inside an async tool, and inside a loop:
                     # without the thread hop a list of N unreachable hosts would
                     # freeze the whole server for N x 5s.
-                    resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=5)
+                    resp = await asyncio.to_thread(safe_urlopen, req, timeout=5)
                     elapsed = round((_time.monotonic() - start) * 1000)
                     results.append({"url": url, "status": resp.status, "ms": elapsed})
                 except Exception as e:
