@@ -45,8 +45,8 @@ Operator proof (every bind, every approval)
 Reaching the consent page proves nothing about who is looking at it.
 In particular a loopback bind is NOT proof of a local operator: behind
 cloudflared, ngrok, Tailscale Funnel or any reverse proxy every remote
-request arrives from 127.0.0.1, and the proxy may rewrite Host too. (Up
-to 1.21.0 a loopback bind skipped this check, which let anyone who could
+request arrives from 127.0.0.1, and the proxy may rewrite Host too. (Before
+1.21.0 a loopback bind skipped this check, which let anyone who could
 reach the port through a tunnel approve their own client and mint a
 full-power token.)
 

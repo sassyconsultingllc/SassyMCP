@@ -10,11 +10,12 @@ All notable changes to SassyMCP. Newest first. Versions follow semver:
 for new user-visible features, PATCH for fixes that don't move buyer-
 facing surfaces.
 
-## [Unreleased] — Security: PowerShell injection in three Windows tools
+## [1.21.1] — 2026-12-11 — Security: PowerShell injection in three Windows tools
 
-**Windows only.** Three tools put caller-supplied text into PowerShell
-script source, where a crafted value could close the string and run
-commands. The tool caller is a language model, so the realistic trigger is
+**Windows only (GHSA-47cj-57j4-wx76, high).** Three tools put
+caller-supplied text into PowerShell script source, where a crafted
+value could close the string and run commands. The tool caller is a
+language model, so the realistic trigger is
 prompt injection: content the agent reads steering it to send a toast, check
 a file's permissions, or hand off to the offline node with an
 attacker-chosen string. Doubling `'` was not escaping, because PowerShell
