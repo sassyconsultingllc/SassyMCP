@@ -132,7 +132,7 @@ def test_ps_quote_refuses_control_characters(bad):
 def test_offline_handoff_refuses_control_characters_in_channel():
     res = asyncio.run(_register(offline)["sassy_offline_handoff"](
         task="t", channel="joint\n$(calc)", start_node=True))
-    assert "control characters" in res["error"]
+    assert "invalid channel" in res["error"]
 
 
 # ── PowerShell itself (pwsh) ──────────────────────────────────────────────
