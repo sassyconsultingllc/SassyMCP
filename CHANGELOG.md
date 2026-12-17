@@ -10,6 +10,24 @@ All notable changes to SassyMCP. Newest first. Versions follow semver:
 for new user-visible features, PATCH for fixes that don't move buyer-
 facing surfaces.
 
+## [1.21.2] — 2026-12-17 — Token-home mismatch warning + tokens.json hot-reload
+
+- **`show-token` / `generate-token` now detect a systemd-run
+  service** (`systemctl show sassymcp`) whose `SASSYMCP_HOME` or
+  `SASSYMCP_AUTH_TOKEN` differs from the invoking shell's, and warn
+  loudly instead of silently printing/writing a tokens.json the
+  running server never reads (the classic "token from show-token
+  gets 401" trap when the unit sets
+  `SASSYMCP_HOME=/var/lib/sassymcp-data`). `show-token` prefers the
+  service's tokens file when readable. Service token values are
+  never printed.
+- **tokens.json is hot-reloaded** (mtime/size-checked per request,
+  fail-safe on corrupt rewrites), so `generate-token` rotation
+  takes effect on the next request with no restart — same pattern
+  as the 1.21.0 allowed-hosts hot-swap. The
+  `SASSYMCP_AUTH_TOKEN` env token still wins, is checked first,
+  and remains fixed at process start.
+
 ## [1.21.1] — 2026-12-11 — Security: PowerShell injection in three Windows tools
 
 **Windows only (GHSA-47cj-57j4-wx76, high).** Three tools put

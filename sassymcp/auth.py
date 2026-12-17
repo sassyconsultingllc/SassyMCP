@@ -10,6 +10,19 @@ Supports two modes:
 If neither is configured, auth is disabled entirely (default).
 When auth IS configured but fails to initialize, the server refuses to start.
 
+Precedence: the env token and file tokens are both accepted; the env
+token is checked first and carries full scopes. The env token is
+fixed at process start (changing it needs a restart), but
+tokens.json is hot-reloaded: verify_token stats the file per request
+(mtime/size) and re-reads it when it changes, so
+`sassymcp generate-token` rotation takes effect on the next request
+with no restart — same pattern as the allowed-hosts hot-swap. A
+corrupt/unreadable rewrite fails safe on the last-known token set.
+Note the CLI resolves tokens.json under the shell's SASSYMCP_HOME;
+when the server runs as a systemd service with a different
+SASSYMCP_HOME, show-token/generate-token warn about the mismatch
+(see sassymcp._service_env).
+
 tokens.json format:
 {
   "tokens": [
@@ -202,7 +215,9 @@ class SassyTokenVerifier(TokenVerifier):
                 "`secrets.token_urlsafe(32)` (or leave the variable unset)."
             )
         self._token_map: dict[str, dict] = {}  # keyed by sha256 hash of token
+        self._file_stamp: tuple[int, int] | None = None
         self._load_tokens()
+        self._file_stamp = self._stat_stamp()
 
     def _hash_token(self, token: str) -> str:
         """One-way hash for internal token keying."""
@@ -212,10 +227,46 @@ class SassyTokenVerifier(TokenVerifier):
         """Short identifier for logging/AccessToken (not the raw token)."""
         return self._hash_token(token)[:12]
 
-    def _load_tokens(self):
-        """Load scoped tokens from tokens.json."""
-        if not _TOKENS_FILE.exists():
+    def _stat_stamp(self) -> tuple[int, int] | None:
+        try:
+            st = _TOKENS_FILE.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _maybe_reload(self):
+        """Hot-reload tokens.json when it changed on disk.
+
+        One stat() per verify; re-reads only on mtime/size change.
+        Fail-safe: a corrupt, unreadable, or newly-unsafe-permissions
+        file keeps the last-known token set in force (logged, never
+        raised into a request). Deleting the file revokes all file
+        tokens on the next request.
+        """
+        stamp = self._stat_stamp()
+        if stamp == self._file_stamp:
             return
+        self._file_stamp = stamp
+        try:
+            self._token_map = self._read_token_map()
+        except (ValueError, PermissionError) as e:
+            logger.error(
+                f"tokens.json reload failed, keeping last-known "
+                f"tokens: {e}")
+            return
+        logger.info(
+            f"Reloaded tokens.json ({len(self._token_map)} scoped "
+            "token(s))")
+
+    def _load_tokens(self):
+        self._token_map = self._read_token_map()
+        logger.info(f"Loaded {len(self._token_map)} scoped token(s)")
+
+    def _read_token_map(self) -> dict[str, dict]:
+        """Parse tokens.json into a fresh hash-keyed map."""
+        token_map: dict[str, dict] = {}
+        if not _TOKENS_FILE.exists():
+            return token_map
 
         if not _check_file_permissions(_TOKENS_FILE):
             raise PermissionError(f"Token file {_TOKENS_FILE} has unsafe permissions")
@@ -240,7 +291,7 @@ class SassyTokenVerifier(TokenVerifier):
                     expires_at = None
 
             token_hash = self._hash_token(tok)
-            self._token_map[token_hash] = {
+            token_map[token_hash] = {
                 "raw_token": tok,  # needed for hmac comparison
                 "client_id": entry.get("client_id", "unknown"),
                 "scopes": entry.get("scopes", []),
@@ -250,7 +301,7 @@ class SassyTokenVerifier(TokenVerifier):
                 "oauth_grant": entry.get("oauth_grant"),
             }
 
-        logger.info(f"Loaded {len(self._token_map)} scoped token(s)")
+        return token_map
 
     async def verify_token(self, token: str) -> AccessToken | None:
         """Verify a bearer token and return access info if valid.
@@ -271,6 +322,8 @@ class SassyTokenVerifier(TokenVerifier):
         """
         if not _token_format_valid(token):
             return None
+
+        self._maybe_reload()
 
         # Static env token wins (it's always exactly one comparison anyway).
         if self._static_token and hmac.compare_digest(token, self._static_token):
