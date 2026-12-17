@@ -1,7 +1,6 @@
 <!--
-   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-   Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-   CodeMark: SCLLC1-SassyMCP-4TMBKYZGMQTB
+   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+   SPDX-License-Identifier: Apache-2.0
 -->
 # Changelog
 
@@ -55,6 +54,49 @@ also ends single-quoted strings at `‘ ’ ‚ ‛` (U+2018–U+201B).
 
 macOS and Linux are unaffected: those branches pass arguments without a
 shell.
+## [Unreleased]
+
+### Security: December 2026 red-team fixes
+
+* **SSRF (high):** `validate_url` accepted `0.0.0.0` (reaches localhost on
+  Linux/macOS), IPv4-mapped (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`),
+  6to4 and Teredo IPv6 forms, CGNAT `100.64.0.0/10` (Tailscale), multicast
+  and reserved space. Classification now uses `ipaddress` globality plus
+  embedded-IPv4 extraction.
+* **SSRF via redirects (high):** `sassy_http`, `sassy_http_ping` and the
+  `sassy_url_*` tools validated only the first URL and then followed
+  redirects (httpx `follow_redirects=True`; urllib follows http/https/ftp).
+  New `safe_async_client()` / `safe_urlopen()` re-validate every hop.
+* **GitHub confused deputy (critical with a `delete_repo` token):** tool
+  arguments were interpolated into API paths and httpx normalizes dot
+  segments, so e.g. `sassy_gh_delete_file path=".." sha=<any>` became
+  `DELETE /repos/{owner}/{repo}`. Every path segment is now percent-encoded
+  and `.` / `..` (including `%2e%2e`) are refused centrally.
+* **GitHub status checks:** star/unstar, mark-read, mark-all-read and
+  remove-branch-protection reported success on 4xx; `get_job_logs` returned
+  error bodies as logs (and now keeps the end of long logs, where failures are).
+* **Crosslink:** unauthenticated mode now requires a loopback `Host` header
+  (DNS-rebinding), refuses non-loopback binds without a token, requires
+  tokens of 16+ characters, uses exact read receipts (session `a` no longer
+  inherits `ab`'s reads), and bounds/parses `limit`.
+* **Memory search:** `%` and `_` in queries are literal; tag filters match
+  whole tags (`tls` no longer matches `mtls`).
+* **Dependencies:** pip-audit 66 -> 0 (mcp 1.30.0, pillow 13.0.0, pyjwt
+  2.15.1, anyio 4.16.0, certifi 2026.11.20); VS Code extension, policy
+  worker, OAuth and billing workers `npm audit` -> 0 (wrangler 4, vitest 5,
+  vsce 4, refreshed overrides).
+
+### Licensing: SassyMCP is now Apache-2.0
+
+* Relicensed from the SassyMCP License v2.0 (free for personal use,
+  commercial use licensed) to the Apache License 2.0. Commercial use no
+  longer requires a license. Added `NOTICE`; `LICENSING.md` rewritten.
+* Source headers now carry `SPDX-License-Identifier: Apache-2.0`; the
+  CodeMark watermark comments and CMI notices are removed.
+* Supporter licenses stay available and remain label-only. Existing
+  commercial seats carry over as business supporter seats.
+* Packaging metadata updated: PyPI `license = "Apache-2.0"` (PEP 639,
+  `hatchling>=1.27`), MCPB manifest, VS Code extension.
 
 ## [1.21.0] — 2026-12-09 — Critical OAuth consent fix; hot-swappable Host allowlist
 

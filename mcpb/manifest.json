@@ -5,7 +5,7 @@
   "version": "1.16.0",
   "description": "One MCP server replacing 75+. File ops, shell, GitHub, Android control, vision, security audit, persona memory — with multi-client auto-config. Everything unlocked, no key required.",
   "author": {"name": "Sassy Consulting LLC", "url": "https://sassyconsultingllc.com"},
-  "license": "Proprietary",
+  "license": "Apache-2.0",
   "homepage": "https://github.com/sassyconsultingllc/SassyMCP",
   "repository": {"type": "git", "url": "https://github.com/sassyconsultingllc/SassyMCP"},
   "icon": "icon.png",

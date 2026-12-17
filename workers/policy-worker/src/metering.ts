@@ -1,6 +1,5 @@
-// Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-// Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-// CodeMark: SCLLC1-SassyMCP-38C5MQCVJGFR
+// Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+// SPDX-License-Identifier: Apache-2.0
 //
 // NOTE ON HEADER STYLE: `#` is not a valid TypeScript comment (top-level `#`
 // lines are a syntax error), so the repo's three header lines are kept here

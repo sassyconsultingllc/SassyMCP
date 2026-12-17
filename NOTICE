@@ -1,0 +1,11 @@
+SassyMCP
+Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+
+This product is licensed under the Apache License, Version 2.0.
+You may obtain a copy of the License in the LICENSE file or at
+https://www.apache.org/licenses/LICENSE-2.0
+
+Releases up to and including v1.21.0 were published under the
+SassyMCP License v2.0 (free for personal use, commercial use licensed).
+Beginning with the release that follows v1.21.0, all code in this
+repository is offered under Apache-2.0.

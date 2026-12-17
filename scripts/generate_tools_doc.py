@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-8S3ZMG8V4Z80
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """Generate the human-readable tool reference: docs/TOOLS.md.
 
 The reference is generated, not hand-written: it registers every module
@@ -83,9 +82,8 @@ def render(tools, tool_to_group, tool_groups) -> str:
 
     lines = [
         "<!--",
-        "   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.",
-        "   Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.",
-        "   CodeMark: SCLLC1-SassyMCP-Q990R0I98MAB",
+        "   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC",
+        "   SPDX-License-Identifier: Apache-2.0",
         "-->",
         "# SassyMCP Tool Reference",
         "",
