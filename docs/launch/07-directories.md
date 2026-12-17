@@ -1,8 +1,9 @@
 <!--
-   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-   Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-   CodeMark: SCLLC1-Projects-GRH6AIHESXCD
+   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+   SPDX-License-Identifier: Apache-2.0
 -->
+> **Superseded licensing (2026-12-11):** SassyMCP is now Apache-2.0 open source. Every "free for personal use / commercial license / not open source" line in this draft is out of date and must be rewritten before use. See [LICENSING.md](../../LICENSING.md).
+
 # MCP Directory Submissions — the always-on engine
 
 This is the durable revenue engine, not the launch spike. Each directory reaches an audience the

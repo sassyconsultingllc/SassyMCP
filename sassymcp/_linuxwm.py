@@ -1,5 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """Window management for Linux/BSD desktops (X11 and XWayland).
 
 Uses only argv-form subprocess calls to widely packaged tools:

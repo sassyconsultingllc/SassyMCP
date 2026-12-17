@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-LAUNCHARGX01
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """Linux sassy_launch_app must never interpolate name into a shell string."""
 from sassymcp.modules.app_launcher import _linux_launch_argv
 

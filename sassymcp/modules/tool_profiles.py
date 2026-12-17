@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-OJBVAHWTZWI3
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """Per-session tool profiles — dashboard-controlled gating of the MCP tool set.
 
 A *profile* is a named subset of the tool catalog that the current MCP

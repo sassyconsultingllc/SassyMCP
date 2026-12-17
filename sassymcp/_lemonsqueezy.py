@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-66AHMHCOLKTF
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """LemonSqueezy License API client.
 
 SassyMCP sells through LemonSqueezy. LS issues the customer-facing
@@ -61,7 +60,7 @@ DEFAULT_VARIANT_MAP: dict[str, dict[str, Any]] = {
     # SassyMCP / SassyMCP Supporter ($25, license keys ON, activation limit 2).
     "1753676": {"tier": "pro", "addons": []},
     # SassyMCP Commercial License ($99/seat, license keys ON, activation
-    # limit 2). Records the commercial-use seat (LICENSE v2.0); like every
+    # limit 2). Records a business supporter seat (pre-Apache-2.0 this was the commercial seat); like every
     # tier it is a label only and gates nothing.
     "2352600": {"tier": "commercial", "addons": []},
 }

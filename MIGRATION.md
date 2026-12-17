@@ -1,7 +1,6 @@
 <!--
-   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-   Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-   CodeMark: SCLLC1-SassyMCP-CTPPSSXQUS7R
+   Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+   SPDX-License-Identifier: Apache-2.0
 -->
 # Migrating to SassyMCP
 
@@ -188,4 +187,4 @@ To add a new module:
 
 ## License
 
-Proprietary — Copyright (c) 2026 Sassy Consulting LLC. All rights reserved.
+Apache-2.0. Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. See [LICENSE](LICENSE).

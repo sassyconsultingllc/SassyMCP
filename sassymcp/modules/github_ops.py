@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-WISHJLR3GBSI
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """SassyMCP GitHub Operations - Full GitHub API toolset.
 
 Complete replacement for the official GitHub MCP server, with proper SHA
@@ -371,7 +370,7 @@ def register(server):
     async def sassy_gh_star_repo(owner: str, repo: str) -> str:
         """Star a repository."""
         try:
-            await _get_gh().put(f"user/starred/{owner}/{repo}")
+            _get_gh()._check(await _get_gh().put(f"user/starred/{owner}/{repo}"), "star repo")
             return _ok({"status": "starred", "repo": f"{owner}/{repo}"})
         except GitHubAPIError as e:
             return _err(str(e))
@@ -380,7 +379,7 @@ def register(server):
     async def sassy_gh_unstar_repo(owner: str, repo: str) -> str:
         """Unstar a repository."""
         try:
-            await _get_gh().delete(f"user/starred/{owner}/{repo}")
+            _get_gh()._check(await _get_gh().delete(f"user/starred/{owner}/{repo}"), "unstar repo")
             return _ok({"status": "unstarred", "repo": f"{owner}/{repo}"})
         except GitHubAPIError as e:
             return _err(str(e))
@@ -705,7 +704,7 @@ def register(server):
     async def sassy_gh_mark_notification_read(thread_id: str) -> str:
         """Mark notification read."""
         try:
-            await _get_gh().patch(f"notifications/threads/{thread_id}")
+            _get_gh()._check(await _get_gh().patch(f"notifications/threads/{thread_id}"), "mark read")
             return _ok({"status": "read", "thread_id": thread_id})
         except GitHubAPIError as e:
             return _err(str(e))
@@ -714,7 +713,7 @@ def register(server):
     async def sassy_gh_mark_all_read() -> str:
         """Mark all notifications read."""
         try:
-            await _get_gh().put("notifications", json_body={"read": True})
+            _get_gh()._check(await _get_gh().put("notifications", json_body={"read": True}), "mark all read")
             return _ok({"status": "all_read"})
         except GitHubAPIError as e:
             return _err(str(e))
@@ -817,7 +816,11 @@ def register(server):
         """Get workflow job logs."""
         try:
             resp = await _get_gh().get(f"repos/{owner}/{repo}/actions/jobs/{job_id}/logs")
-            return resp.text[:50000]
+            if resp.status_code >= 400:
+                _get_gh()._check(resp, "job logs")
+            text = resp.text
+            # Keep the END of the log: failures are at the bottom.
+            return text if len(text) <= 50000 else "<<truncated: last 50000 chars>>\n" + text[-50000:]
         except GitHubAPIError as e:
             return _err(str(e))
 
@@ -1010,7 +1013,7 @@ def register(server):
     async def sassy_gh_remove_branch_protection(owner: str, repo: str, branch: str = "main") -> str:
         """Remove branch protection."""
         try:
-            await _get_gh().delete(f"repos/{owner}/{repo}/branches/{branch}/protection")
+            _get_gh()._check(await _get_gh().delete(f"repos/{owner}/{repo}/branches/{branch}/protection"), "remove protection")
             return _ok({"status": "removed", "branch": branch})
         except GitHubAPIError as e:
             return _err(str(e))

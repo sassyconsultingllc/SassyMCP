@@ -1,6 +1,5 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
-# Proprietary source. This notice is Copyright Management Information (17 U.S.C. 1202); removal or alteration prohibited.
-# CodeMark: SCLLC1-SassyMCP-DIWQZTX2DVLX
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
+# SPDX-License-Identifier: Apache-2.0
 """SassyMCP Memory — Persistent cross-session memory with concept-based organization.
 
 The memory layer is built into SassyMCP. No separate server needed.
@@ -110,23 +109,29 @@ class MemoryStore:
         validate_name(project, "project", allow_empty=True)
         conditions = []
         params = []
+
+        def _esc(v: str) -> str:
+            # '%' and '_' in user text are literals, not wildcards
+            return v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
         if query:
-            conditions.append("(key LIKE ? OR value LIKE ?)")
-            params.extend([f"%{query}%", f"%{query}%"])
+            conditions.append("(key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\')")
+            params.extend([f"%{_esc(query)}%", f"%{_esc(query)}%"])
         if tags:
             for tag in tags:
-                conditions.append("tags LIKE ?")
-                params.append(f"%{tag}%")
+                # exact tag membership: "tls" must not match "tls-old" or "mtls"
+                conditions.append("(',' || tags || ',') LIKE ? ESCAPE '\\'")
+                params.append(f"%,{_esc(tag)},%")
         if project:
-            conditions.append("project LIKE ?")
-            params.append(f"%{project}%")
+            conditions.append("project LIKE ? ESCAPE '\\'")
+            params.append(f"%{_esc(project)}%")
         if priority:
             conditions.append("priority=?")
             params.append(priority)
 
         where = " AND ".join(conditions) if conditions else "1=1"
         with closing(_open()) as conn:
-            rows = conn.execute(
+            rows = conn.execute(  # nosec B608 - {where} is built from fixed fragments; values are bound
                 f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC LIMIT ?",
                 params + [limit]).fetchall()
         return [dict(r) for r in rows]

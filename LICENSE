@@ -1,154 +1,202 @@
-SassyMCP License
-Free for Personal Use - Commercial Use Requires a License
-Version 2.0, effective 2026-11-08
 
-Copyright (c) 2026 Sassy Consulting LLC. All rights reserved.
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
 
--------------------------------------------------------------------------------
-PLAIN-ENGLISH SUMMARY (not part of the license; the terms below control)
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
-  - Individuals: free, every tool included, on as many of your own devices
-    as you like. Nothing is held back for a paid tier.
-  - Using it for work - for a company, for clients, or as part of a paid
-    job - needs a commercial license. You can evaluate it at work for 30
-    days first.
-  - The source code is public so you can read and audit it. It is NOT open
-    source: you may not redistribute it, sell it, or host it as a service
-    for others.
-  - The optional supporter license is a tip. It does not grant commercial
-    rights.
-  - SassyMCP runs shell commands, edits files, and controls devices on your
-    behalf. Its safety features reduce risk; they do not eliminate it. You
-    use it at your own risk.
--------------------------------------------------------------------------------
+   1. Definitions.
 
-1. DEFINITIONS
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
 
-"Software" means SassyMCP, including its executables, packages, source code,
-documentation, and any updates made available to you.
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
 
-"You" means the individual or entity exercising rights under this License.
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
 
-"Personal Use" means use by an individual, for that individual's own
-purposes, that is not Commercial Use. Examples: personal projects, hobby
-work, personal automation, learning, research, and contributing to open
-source projects that are not themselves sold or used to provide paid
-services.
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
 
-"Educational Use" means use by students or teachers for coursework,
-teaching, or academic research at an accredited educational institution,
-where the use is not Commercial Use.
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
 
-"Commercial Use" means any use that is not Personal Use or Educational Use,
-including any use (a) by, for, or on behalf of a business, government
-agency, or other organization; (b) as part of work you are paid to do,
-whether as an employee, contractor, or freelancer; or (c) to provide a
-product or service to others for compensation.
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
 
-"Commercial License" means a paid license for Commercial Use purchased from
-Sassy Consulting LLC.
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
 
-2. PERSONAL AND EDUCATIONAL USE LICENSE
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
 
-Subject to this License, Sassy Consulting LLC grants You a worldwide,
-royalty-free, non-exclusive, non-transferable license to download, install,
-and run the Software on any number of devices You own or control, for
-Personal Use or Educational Use. You may modify the Software for Your own
-Personal Use or Educational Use, provided You do not distribute the
-modifications.
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
 
-3. COMMERCIAL USE
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
 
-Commercial Use requires a Commercial License, available from Sassy
-Consulting LLC at https://sassyconsultingllc.com/store or by contacting
-info@sassyconsultingllc.com. The scope of a Commercial License (number of
-seats, term, and support) is set at purchase and is governed by these terms
-together with the terms presented at purchase.
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
 
-Evaluation: You may use the Software for Commercial Use, free of charge, for
-up to 30 days, solely to evaluate whether to purchase a Commercial License.
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
 
-Supporter licenses: an optional supporter license purchased to support
-development is a contribution. It does not grant Commercial Use rights
-unless the purchase terms expressly say so.
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
 
-4. SOURCE CODE
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
 
-The source code is published so users can read, review, and audit what the
-Software does. Publication does not make the Software open source and does
-not grant any right beyond those expressly stated in this License.
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
 
-5. RESTRICTIONS
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
 
-Except as expressly permitted by this License, You may not:
-  (a) copy, distribute, publish, sell, rent, lease, or sublicense the
-      Software or any modified version of it;
-  (b) offer the Software, or functionality substantially derived from it,
-      to third parties as a hosted, managed, or network service;
-  (c) use the Software's source code to create or distribute a competing
-      product;
-  (d) remove, alter, or obscure any copyright notice, license notice, or
-      other proprietary marking in the Software; or
-  (e) circumvent, disable, or interfere with any license-key or
-      license-verification mechanism in the Software.
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
 
-6. AUTHORIZED USE OF SECURITY AND AUTOMATION FEATURES
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
 
-The Software includes network-scanning, security-auditing, device-control,
-and remote-execution features. You may use them only on systems, networks,
-and devices that You own or are expressly authorized to test or control.
-You are solely responsible for complying with all laws that apply to Your
-use of the Software.
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
 
-7. THIRD-PARTY COMPONENTS
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
 
-The Software includes or depends on third-party components that are licensed
-under their own terms. Those terms govern those components, and nothing in
-this License restricts rights You have under them.
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
 
-8. FEEDBACK AND CONTRIBUTIONS
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
 
-If You submit feedback, issues, suggestions, or code contributions, You grant
-Sassy Consulting LLC a perpetual, irrevocable, worldwide, royalty-free
-license to use, modify, and incorporate them into the Software or any other
-product, without obligation to You.
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
 
-9. TERMINATION
+   END OF TERMS AND CONDITIONS
 
-This License terminates automatically if You breach it. On termination You
-must stop using the Software and delete all copies in Your possession.
-Sections 5 through 12 survive termination.
+   APPENDIX: How to apply the Apache License to your work.
 
-10. DISCLAIMER OF WARRANTY
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
 
-THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY
-KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. THE
-SOFTWARE EXECUTES COMMANDS, MODIFIES FILES, AND CONTROLS DEVICES AT THE
-DIRECTION OF AI MODELS AND USERS. ITS SAFETY FEATURES, INCLUDING DELETE
-INTERCEPTION AND SENSITIVE-SCREEN DETECTION, ARE PROVIDED ON A BEST-EFFORT
-BASIS AND ARE NOT GUARANTEED TO PREVENT DATA LOSS, DAMAGE, OR UNINTENDED
-ACTIONS. YOU ARE RESPONSIBLE FOR BACKING UP YOUR DATA AND REVIEWING THE
-ACTIONS THE SOFTWARE TAKES.
+   Copyright [yyyy] [name of copyright owner]
 
-11. LIMITATION OF LIABILITY
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
 
-TO THE MAXIMUM EXTENT PERMITTED BY LAW, IN NO EVENT SHALL SASSY CONSULTING
-LLC BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR
-PUNITIVE DAMAGES, OR FOR ANY LOSS OF DATA, PROFITS, OR BUSINESS, ARISING
-FROM OR RELATED TO THE SOFTWARE, HOWEVER CAUSED AND UNDER ANY THEORY OF
-LIABILITY. SASSY CONSULTING LLC'S TOTAL LIABILITY FOR ALL CLAIMS RELATING TO
-THE SOFTWARE SHALL NOT EXCEED THE AMOUNT YOU PAID FOR IT IN THE TWELVE MONTHS
-BEFORE THE CLAIM AROSE.
+       http://www.apache.org/licenses/LICENSE-2.0
 
-12. GENERAL
-
-This License is governed by the laws of the State of Wisconsin, USA,
-without regard to its conflict-of-laws rules. If any provision is held
-unenforceable, the remaining provisions stay in effect. Sassy Consulting LLC
-may release future versions of the Software under different terms; the
-version of this License that accompanied the copy You obtained continues to
-govern that copy. Versions of the Software released before 2026-11-08 were
-distributed under the "SassyMCP Proprietary License".
-
-Questions and Commercial Licenses: info@sassyconsultingllc.com
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.

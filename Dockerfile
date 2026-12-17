@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC. All rights reserved.
+# Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
 # Container image for the Docker MCP catalog. The gateway speaks MCP over stdio.
 
 FROM python:3.12-slim-bookworm
