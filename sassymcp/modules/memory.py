@@ -26,6 +26,7 @@ from contextlib import closing
 from typing import TypedDict
 
 from sassymcp._db import open_db
+from sassymcp._names import slugify, validate_key, validate_name
 from sassymcp._paths import HOME as _SASSY_HOME
 
 logger = logging.getLogger("sassymcp.memory")
@@ -75,6 +76,11 @@ class MemoryStore:
 
     def remember(self, key: str, value: str, tags: list[str] | None = None,
                  priority: str = "normal", project: str = "") -> dict:
+        # Writes are allowlisted. recall/forget deliberately are NOT, so a
+        # key persisted before validation existed can still be read and
+        # removed with the normal tools.
+        validate_key(key)
+        validate_name(project, "project", allow_empty=True)
         now = time.time()
         tag_str = ",".join(tags) if tags else ""
         with closing(_open()) as conn:
@@ -101,6 +107,7 @@ class MemoryStore:
 
     def search(self, query: str = "", tags: list[str] | None = None, project: str = "",
                priority: str = "", limit: int = 20) -> list[dict]:
+        validate_name(project, "project", allow_empty=True)
         conditions = []
         params = []
         if query:
@@ -131,6 +138,7 @@ class MemoryStore:
             return cursor.rowcount > 0
 
     def log_milestone(self, event: str, project: str = "", tags: list[str] | None = None):
+        validate_name(project, "project", allow_empty=True)
         tag_str = ",".join(tags) if tags else ""
         with closing(_open()) as conn:
             conn.execute(
@@ -139,6 +147,7 @@ class MemoryStore:
             conn.commit()
 
     def get_milestones(self, project: str = "", limit: int = 20) -> list[dict]:
+        validate_name(project, "project", allow_empty=True)
         with closing(_open()) as conn:
             if project:
                 rows = conn.execute(
@@ -466,6 +475,7 @@ def register(server):
         files_touched: str = "",
         project: str = "",
         context_notes: str = "",
+        session_id: str = "",
     ) -> HandoffResult:
         """Write a session handoff — saves state to BOTH memory and crosslink.
 
@@ -478,9 +488,13 @@ def register(server):
         next_steps: comma-separated ordered list of what to do next
         blockers: comma-separated list of blockers
         files_touched: comma-separated list of files modified
-        project: project name
+        project: project name, ^[a-z0-9][a-z0-9_-]{0,63}$ (refused otherwise)
         context_notes: critical context the next session needs
+        session_id: sender id for the crosslink message, same rule as project.
+                    Empty keeps the legacy sender "memory".
         """
+        validate_name(project, "project", allow_empty=True)
+        sender = validate_name(session_id, "session_id") if session_id else "memory"
         handoff = {
             "task": task,
             "status": status,
@@ -490,11 +504,15 @@ def register(server):
             "files_touched": [s.strip() for s in files_touched.split(",") if s.strip()] if files_touched else [],
             "project": project,
             "context_notes": context_notes,
+            "session_id": sender,
             "timestamp": time.time(),
         }
 
         # Save to memory
-        key = f"task_{task.lower().replace(' ', '_')[:40]}_{project}_state" if project else f"task_{task.lower().replace(' ', '_')[:40]}_state"
+        # The key is DERIVED from free text, so slugify it rather than refuse:
+        # the task description is prose, not an identifier.
+        concept = slugify(task, max_len=40)
+        key = f"task_{concept}_{project}_state" if project else f"task_{concept}_state"
         _memory.remember(key, json.dumps(handoff), tags=["task-active", "handoff"],
                          priority="high", project=project)
 
@@ -504,7 +522,7 @@ def register(server):
         crosslink_posted = True
         try:
             from sassymcp.modules.crosslink import _post_message
-            _post_message("memory", "task-handoff", json.dumps(handoff))
+            _post_message(sender, "task-handoff", json.dumps(handoff))
         except Exception as e:
             logger.warning("memory handoff: crosslink post to 'task-handoff' failed: %s", e)
             crosslink_posted = False

@@ -28,11 +28,13 @@ having to opt in.
 import json
 import logging
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
 from sassymcp import _netstate
+from sassymcp._names import validate_name
 from sassymcp.modules._tool_loader import get_group_for_tool
 
 logger = logging.getLogger("sassymcp.offline")
@@ -119,9 +121,26 @@ def _hermes_paths() -> dict[str, Any]:
     }
 
 
+# Every character PowerShell's tokenizer treats as a single quote. Doubling
+# only ASCII ' let "x’; calc; ’" close the string and run code, because
+# U+2018/U+2019/U+201A/U+201B end a single-quoted string too.
+_PS_SINGLE_QUOTES = ("'", "‘", "’", "‚", "‛")
+
+
 def _ps_quote(value: Any) -> str:
-    """Single-quote a value for PowerShell (' is escaped as '')."""
-    return "'" + str(value).replace("'", "''") + "'"
+    """Single-quote a value for PowerShell script text.
+
+    Doubles every single-quote character PowerShell recognises (the same rule
+    as its own CodeGeneration.EscapeSingleQuotedStringContent) and refuses
+    control characters, which have no business in a quoted token and could
+    split a line fed to an interactive session.
+    """
+    s = str(value)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+        raise ValueError("value contains control characters")
+    for q in _PS_SINGLE_QUOTES:
+        s = s.replace(q, q + q)
+    return "'" + s + "'"
 
 
 # ── In-process tool surface for a local model ─────────────────────────
@@ -354,6 +373,7 @@ def register(server):
         channel: str = "joint",
         next_steps: str = "",
         start_node: bool = False,
+        session_id: str = "",
     ) -> dict[str, Any]:
         """Hand the current task to the local model and keep working.
 
@@ -365,9 +385,23 @@ def register(server):
 
         task: what was being worked on.
         channel: crosslink channel Hermes listens on (default 'joint').
+                 Must match ^[a-z0-9][a-z0-9_-]{0,63}$.
         next_steps: newline- or semicolon-separated ordered steps.
         start_node: True to actually start the local node.
+        session_id: sender id for the crosslink message (same rule as
+                    channel). Empty keeps the legacy sender "offline-handoff".
         """
+        # `channel` lands in a memory key, a crosslink channel, a session
+        # name, an env var Hermes reads, and a launch line an operator may
+        # paste into a shell. A control-character check alone let
+        # "joint\n$(calc)"-class values through on older builds and still
+        # passes "$(calc)"; the allowlist closes every sink at once. Checked
+        # before anything is written, so a refusal leaves no partial state.
+        try:
+            validate_name(channel, "channel")
+            sender = validate_name(session_id, "session_id") if session_id else "offline-handoff"
+        except ValueError as e:
+            return {"error": str(e)}
         fb = _netstate.fallback_ready()
         hermes = _hermes_paths()
         st = _netstate.snapshot()
@@ -400,17 +434,20 @@ def register(server):
         try:
             from sassymcp.modules.crosslink import _post_message
             _post_message(
-                "offline-handoff", channel,
+                sender, channel,
                 "turn=1 from=sassymcp [OFFLINE HANDOFF]\n" + json.dumps(payload, indent=2),
             )
             posted = True
         except Exception as e:
             logger.warning(f"offline handoff: crosslink post failed: {e}")
 
+        # POSIX env prefix. The channel is allowlisted, but the model tag
+        # comes from a local inference server's /api/tags, which is not ours
+        # to trust: shlex.quote every value.
         env_line = " ".join([
-            f'JOINT_CHANNEL={channel}',
-            f'HERMES_MODEL={(fb["chosen"] or {}).get("model", "<pulled-model-tag>")}',
-            "SASSYMCP_GROUPS=" + ",".join(OFFLINE_GROUPS),
+            "JOINT_CHANNEL=" + shlex.quote(channel),
+            "HERMES_MODEL=" + shlex.quote(str((fb["chosen"] or {}).get("model", "<pulled-model-tag>"))),
+            "SASSYMCP_GROUPS=" + shlex.quote(",".join(OFFLINE_GROUPS)),
         ])
         # PowerShell launch line: single-quote every value ('' escapes a
         # literal ') so spaces or specials in the channel/model names cannot

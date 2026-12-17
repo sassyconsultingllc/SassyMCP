@@ -207,17 +207,25 @@ def register(server):
                 return {"status": "failed", "method": method, "error": "timed out"}
 
         # ── Windows toast ─────────────────────────────────────────────
-        # Sanitize inputs for XML/PowerShell safety
+        # title/message reach PowerShell ONLY through environment variables,
+        # never as script text. Quote-escaping them into the script is not
+        # enough: PowerShell also treats U+2018/U+2019/U+201A/U+201B as single
+        # quotes, so a title like "done’; calc; ’" ended the string and ran
+        # code. A $env: read is a value, so its content is never parsed.
         import xml.sax.saxutils
-        safe_title = title.replace(chr(39), chr(39)+chr(39))  # PS single-quote escape
-        safe_message = message.replace(chr(39), chr(39)+chr(39))
-        xml_title = xml.sax.saxutils.escape(title)
-        xml_message = xml.sax.saxutils.escape(message)
+        _xml_entities = {'"': "&quot;", "'": "&apos;"}
+        toast_env = {
+            **os.environ,
+            "SASSYMCP_TOAST_TITLE": title,
+            "SASSYMCP_TOAST_MESSAGE": message,
+            "SASSYMCP_TOAST_TITLE_XML": xml.sax.saxutils.escape(title, _xml_entities),
+            "SASSYMCP_TOAST_MESSAGE_XML": xml.sax.saxutils.escape(message, _xml_entities),
+        }
 
         # Try BurntToast first (most capable)
-        ps_bt = f"New-BurntToastNotification -Text '{safe_title}', '{safe_message}'"
+        ps_bt = "New-BurntToastNotification -Text $env:SASSYMCP_TOAST_TITLE, $env:SASSYMCP_TOAST_MESSAGE"
         proc = await asyncio.create_subprocess_exec(
-            "powershell.exe", "-NoProfile", "-Command", ps_bt,
+            "powershell.exe", "-NoProfile", "-Command", ps_bt, env=toast_env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
@@ -236,14 +244,17 @@ def register(server):
         ps_net = (
             "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null; "
             "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType=WindowsRuntime] | Out-Null; "
-            f"$xml = '<toast duration=\"{duration}\"><visual><binding template=\"ToastGeneric\">"
-            f"<text>{xml_title}</text><text>{xml_message}</text></binding></visual></toast>'; "
+            # `duration` is pinned to "short"/"long" above, so it is safe inline;
+            # the XML-escaped text is concatenated from $env:, not spliced in.
+            f"$xml = '<toast duration=\"{duration}\"><visual><binding template=\"ToastGeneric\"><text>' + "
+            "$env:SASSYMCP_TOAST_TITLE_XML + '</text><text>' + $env:SASSYMCP_TOAST_MESSAGE_XML + "
+            "'</text></binding></visual></toast>'; "
             "$xdoc = [Windows.Data.Xml.Dom.XmlDocument]::new(); $xdoc.LoadXml($xml); "
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($xdoc); "
             "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('SassyMCP').Show($toast)"
         )
         proc2 = await asyncio.create_subprocess_exec(
-            "powershell.exe", "-NoProfile", "-Command", ps_net,
+            "powershell.exe", "-NoProfile", "-Command", ps_net, env=toast_env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             _, _stderr2 = await asyncio.wait_for(proc2.communicate(), timeout=10)

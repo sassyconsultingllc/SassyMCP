@@ -10,11 +10,174 @@ All notable changes to SassyMCP. Newest first. Versions follow semver:
 for new user-visible features, PATCH for fixes that don't move buyer-
 facing surfaces.
 
-## [Unreleased]
+## [1.21.2] — 2026-12-17 — Token-home mismatch warning + tokens.json hot-reload
+
+- **`show-token` / `generate-token` now detect a systemd-run
+  service** (`systemctl show sassymcp`) whose `SASSYMCP_HOME` or
+  `SASSYMCP_AUTH_TOKEN` differs from the invoking shell's, and warn
+  loudly instead of silently printing/writing a tokens.json the
+  running server never reads (the classic "token from show-token
+  gets 401" trap when the unit sets
+  `SASSYMCP_HOME=/var/lib/sassymcp-data`). `show-token` prefers the
+  service's tokens file when readable. Service token values are
+  never printed.
+- **tokens.json is hot-reloaded** (mtime/size-checked per request,
+  fail-safe on corrupt rewrites), so `generate-token` rotation
+  takes effect on the next request with no restart — same pattern
+  as the 1.21.0 allowed-hosts hot-swap. The
+  `SASSYMCP_AUTH_TOKEN` env token still wins, is checked first,
+  and remains fixed at process start.
+
+## [1.21.1] — 2026-12-11 — Security: PowerShell injection in three Windows tools
+
+**Windows only (GHSA-47cj-57j4-wx76, high).** Three tools put
+caller-supplied text into PowerShell script source, where a crafted
+value could close the string and run commands. The tool caller is a
+language model, so the realistic trigger is
+prompt injection: content the agent reads steering it to send a toast, check
+a file's permissions, or hand off to the offline node with an
+attacker-chosen string. Doubling `'` was not escaping, because PowerShell
+also ends single-quoted strings at `‘ ’ ‚ ‛` (U+2018–U+201B).
+
+- `sassy_toast` (1.0.0–1.21.0): the .NET fallback, which runs whenever the
+  BurntToast module is not installed, had no PowerShell escaping at all, so
+  a plain `'` broke out. The BurntToast path was bypassable with `’`. The
+  title and message now reach PowerShell only through environment
+  variables.
+- `sassy_file_permissions` (1.0.0–1.21.0): `’` in `path` broke out of
+  `Get-Acl '…'`. The path now arrives through `$env:` and is read with
+  `-LiteralPath`.
+- `sassy_offline_handoff` with `start_node=true` (1.14.4–1.21.0): `channel`
+  went into the PowerShell session's launch line. 1.14.4–1.15.2 used
+  unescaped `"…"`, so `$(…)` ran; 1.16.0–1.21.0 doubled only `'`. The
+  quoting helper now doubles every PowerShell quote character, and control
+  characters in `channel` are refused.
+
+macOS and Linux are unaffected: those branches pass arguments without a
+shell.
+
+## [1.21.0] — 2026-12-09 — Critical OAuth consent fix; hot-swappable Host allowlist
+
+### Security: OAuth consent always requires operator proof
+
+**Critical fix (GHSA-9cmx-8524-fw6h) — upgrade if you expose SassyMCP
+through a tunnel or reverse proxy.** Affects 1.18.0 through 1.20.0 when
+the built-in OAuth server is active (bearer auth on,
+`SASSYMCP_OAUTH_ISSUER` *not* set) and the server
+is bound to loopback but reachable through cloudflared, ngrok, Tailscale
+Funnel, nginx or similar — the default `start-tunnel.bat` layout without
+the `sassymcp-oauth` worker. The consent screen treated a loopback bind as
+proof that the person approving was the local operator; through a tunnel
+every visitor arrives from 127.0.0.1, so a remote party could approve its
+own client and obtain a working bearer token without any credentials.
+Setups with `SASSYMCP_OAUTH_ISSUER` pointing at the `sassymcp-oauth`
+worker, or with the server unreachable from other machines, were not
+exposed.
+
+- Approve on `/oauth/consent` now always requires either the request's
+  one-time **approval code** — printed to the server console / log when
+  the sign-in starts, never sent to the browser — or an admin-scoped
+  bearer token, on every bind address.
+- Five wrong codes discard the request; the client must start over.
+- Deny still needs no proof.
+- If you ran an affected setup, review `~/.sassymcp/oauth.json` for
+  clients you don't recognise, revoke unknown entries in `tokens.json`
+  (entries carrying an `oauth_grant` tag were issued via OAuth), and
+  rotate your static token.
+
+### Hot-swappable Host allowlist (no-restart tunnel hostnames)
+
+A Cloudflare *quick* tunnel mints a random `*.trycloudflare.com`
+hostname that is only known *after* the tunnel starts — but
+`SASSYMCP_ALLOWED_HOSTS` had to list it *before* the server started.
+That catch-22 is gone: the allowlist is now file-backed and live.
+
+- **`sassymcp allow-host <hostname>`** appends to
+  `~/.sassymcp/allowed_hosts` and takes effect on the running server's
+  very next request — no restart, no re-exec. `sassymcp list-hosts`
+  shows the effective list; `sassymcp deny-host <hostname>` removes one
+  (also live). Loopback (`localhost`, `127.0.0.1`) is always allowed and
+  can't be removed.
+- The file is the runtime source of truth; `SASSYMCP_ALLOWED_HOSTS`
+  remains the initial seed (the first `allow-host` write carries the
+  env-var hosts into the file, so nothing already allowed stops being
+  allowed). The file also seeds the next boot.
+- Enforcement is unchanged: the MCP SDK's per-request check still
+  returns HTTP 421 for unknown Hosts (and 403 for bad Origins). Only the
+  list contents are live — the check itself was not reimplemented. The
+  sync is mtime-cached, so an unchanged file costs one `stat()` per
+  request; a corrupt/unreadable file fails safe on the last-known list.
+- **`sassymcp tunnel`** — one-command quick tunnel: starts
+  `cloudflared tunnel --url http://127.0.0.1:21001`, reads the minted
+  `*.trycloudflare.com` hostname from cloudflared's output, and
+  allow-lists it automatically. Runs in the foreground until Ctrl-C.
+  Warns if nothing is listening on the bridge port yet.
+- **Opt-in suffix wildcards**: `sassymcp allow-host *.trycloudflare.com`
+  admits any hostname under that suffix, provisioned live per request.
+  Explicit opt-in only, never default-on; a bare `*` is rejected. With
+  a wildcard the bearer token is the only gate for hosts under that
+  suffix — DNS-rebinding protection is effectively off there, so never
+  combine a wildcard with auth disabled (the server logs a loud warning
+  if you do). Prefer the exact hostname when you can.
+- See `docs/TUNNEL.md` ("Quick tunnels") for the new flow: start tunnel
+  → `sassymcp allow-host <new-name>` → requests pass.
+
+## [1.20.0] — 2026-11-09 — Update checker & setup wizard improvements
+
+### Features
+
+* **Multi-source update checking**: `sassy_update_check` and the CLI wizard
+  now query both GitHub Releases and PyPI concurrently, reporting the
+  newest version found across all sources along with the right upgrade
+  command for the current installation method (`pipx`, `pip`, or binary).
+* **CLI wizard Menu Option 6 ("Check for updates")**: added an explicit
+  menu item in the interactive setup wizard (`sassymcp setup`) to check for
+  available updates across GitHub and PyPI, displaying installed version,
+  remote versions, and tailored upgrade instructions.
+
+### Tests
+
+* **Portable intercept test suite**: `tests/test_intercept.py` dynamically
+  resolves paths against the running host's filesystem and repository root
+  instead of hardcoded Windows drive paths (`V:\...`, `C:\...`), passing all
+  152 checks identically on Linux, macOS, and Windows.
+
+## [1.19.0] — 2026-11-09 — Linux/BSD/macOS compatibility pass
+
+### Cross-platform
+
+Commands now work across Linux distros (Debian/Kali/Ubuntu, Fedora/RHEL,
+Arch, openSUSE, Alpine, Void, Gentoo), the BSDs and macOS.
+
+* `sassy_setup_tools` detects the native package manager (apt, dnf, yum,
+  pacman, zypper, apk, xbps, emerge, pkg, pkg_add, pkgin, brew) and uses
+  that distro's package names. Non-root installs use `sudo -n`, so a
+  password prompt fails fast with a hint instead of hanging.
+* Linux window control (new `_linuxwm.py`, wmctrl/xdotool/xrandr): window
+  list, focus, close, move/resize, maximize/minimize/restore, snap, and
+  monitor layout. Resize no longer moves the window to 0,0 when x/y is -1.
+* Fallbacks for minimal installs: `ss` / `ip neigh`, `dig` / `host` /
+  `getent` for `nslookup`, `tracepath` / `mtr`, syslog files without
+  journald, Wi-Fi scan without assuming `wlan0` (iwd supported).
+* Firewall status checks ufw, firewalld, nftables/iptables, and pf/ipfw.
+  Endpoint status reports ClamAV per distro plus SELinux/AppArmor.
+* Wayland clipboard (wl-clipboard); BlueZ >= 5.65 paired-device syntax.
+* `shell="powershell"` runs `pwsh` on Linux/macOS when installed; the
+  default shell is host-appropriate and verified to exist.
+* POSIX `/bin/sh` launchers matching the `.bat` scripts: `start-local.sh`,
+  `start-lan.sh`, `start-supervised.sh`, `start-tunnel.sh`, `deploy.sh`,
+  and `autostart-bridge.sh` (systemd user unit / LaunchAgent / crontab).
+
+### License
+
+* Free for personal and educational use; commercial use requires a
+  license (see `LICENSE` and `LICENSING.md`).
+
+### Post-1.16 work also shipping in this release
 
 Written on 2026-09-23/24 as part of a v1.16.0 respin, but v1.16.0 was tagged
 and published on 2026-09-22 without it, and v1.17.0/v1.18.0 shipped without it
-too. References to "v1.16.0" below mean this unreleased work.
+too. References to "v1.16.0" below mean this work.
 
 ### Split architecture scaffold (remote policy worker)
 
