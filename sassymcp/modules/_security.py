@@ -401,8 +401,28 @@ _PRIVATE_RANGES = [
 _URL_MAX_LEN = 2048
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _is_private_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return any(addr in net for net in _PRIVATE_RANGES)
+    """True for anything that isn't a public unicast address.
+
+    Covers what the old range list missed: 0.0.0.0/8 (reaches localhost on
+    Linux and macOS), 100.64.0.0/10 (CGNAT, including Tailscale), multicast,
+    reserved and documentation space, and IPv6 forms that embed an IPv4
+    target (IPv4-mapped ::ffff:a.b.c.d, NAT64 64:ff9b::/96, 6to4, Teredo).
+    """
+    if isinstance(addr, ipaddress.IPv6Address):
+        embedded = addr.ipv4_mapped or addr.sixtofour
+        if embedded is None and addr in _NAT64:
+            embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if embedded is not None:
+            return _is_private_ip(embedded)
+        if addr.teredo:
+            return True
+    if any(addr in net for net in _PRIVATE_RANGES):
+        return True
+    return (not addr.is_global) or addr.is_multicast or addr.is_unspecified or addr.is_reserved
 
 
 def validate_url(url: str, allow_private: bool = False) -> tuple[bool, str | None]:
@@ -472,6 +492,63 @@ def validate_url(url: str, allow_private: bool = False) -> tuple[bool, str | Non
             )
 
     return True, None
+
+
+# ── SSRF-safe HTTP clients ─────────────────────────────────────────
+# validate_url() only checks the URL a tool was given. Every client that
+# follows redirects must re-check each hop, or a public URL can 302 to
+# 127.0.0.1 / 169.254.169.254 / a LAN service. These helpers do that.
+
+_MAX_REDIRECTS = 5
+
+
+class BlockedURLError(Exception):
+    """Raised when a request (or a redirect hop) targets a blocked URL."""
+
+
+def safe_async_client(**kwargs):
+    """httpx.AsyncClient that validates every request, including redirects.
+
+    httpx fires request event hooks for each hop it sends, so a redirect into
+    private space raises BlockedURLError before any bytes go out. Credentials
+    are stripped by httpx itself on cross-origin redirects.
+    """
+    import httpx
+
+    async def _check(request):
+        ok, err = validate_url(str(request.url))
+        if not ok:
+            raise BlockedURLError(err or "blocked URL")
+
+    hooks = kwargs.pop("event_hooks", {}) or {}
+    hooks = {**hooks, "request": [*hooks.get("request", []), _check]}
+    kwargs.setdefault("max_redirects", _MAX_REDIRECTS)
+    return httpx.AsyncClient(event_hooks=hooks, **kwargs)
+
+
+def safe_urlopen(req, timeout: float = 15, data=None):
+    """urllib.request.urlopen that re-validates every redirect hop.
+
+    The stock opener follows redirects to http, https AND ftp without any
+    SSRF check; this one refuses any hop validate_url() rejects.
+    """
+    import urllib.request
+
+    class _Redirect(urllib.request.HTTPRedirectHandler):
+        max_redirections = _MAX_REDIRECTS
+
+        def redirect_request(self, req_, fp, code, msg, headers, newurl):
+            ok, err = validate_url(newurl)
+            if not ok:
+                raise BlockedURLError(err or "blocked redirect")
+            return super().redirect_request(req_, fp, code, msg, headers, newurl)
+
+    full_url = req.full_url if hasattr(req, "full_url") else str(req)
+    ok, err = validate_url(full_url)
+    if not ok:
+        raise BlockedURLError(err or "blocked URL")
+    opener = urllib.request.build_opener(_Redirect())
+    return opener.open(req, data=data, timeout=timeout)
 
 
 # ── Delete Command Detection ────────────────────────────────────────

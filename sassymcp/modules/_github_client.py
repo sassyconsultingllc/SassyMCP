@@ -15,6 +15,7 @@ import logging
 import os
 import re
 from typing import Any
+from urllib.parse import quote, unquote
 
 from sassymcp import __version__
 
@@ -42,6 +43,29 @@ class GitHubAPIError(Exception):
 # handler returns the clean error string.
 _OWNER_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _REPOS_PATH = re.compile(r"^/?repos/([^/]+)/([^/]+?)(?:/|$)")
+
+
+def _safe_api_path(path: str) -> str:
+    """Encode each path segment and refuse dot segments.
+
+    Tool arguments (branch, label name, tag, file path, gist id, thread id,
+    team slug...) are interpolated into the path with f-strings. Without this,
+    an argument like "../../../user/repos" or "x/../../.." walks the request to
+    a different endpoint with the same verb and token, e.g. turning
+    remove_branch_protection (DELETE) into DELETE /repos/{owner}/{repo}.
+    '?' and '#' are encoded so they can't inject a query string either.
+    """
+    if path.startswith("http"):
+        return path
+    out = []
+    for seg in path.lstrip("/").split("/"):
+        raw = unquote(seg)
+        if raw in (".", ".."):
+            raise GitHubAPIError(400, f"invalid path segment {raw!r}", path)
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+            raise GitHubAPIError(400, "control characters in path", path)
+        out.append(quote(raw, safe="@:!$&'()*+,;=-._~"))
+    return "/".join(out)
 
 
 def _validate_owner_repo(path: str) -> None:
@@ -104,6 +128,7 @@ class GitHubClient:
     ) -> httpx.Response:
         """Make an authenticated GitHub API request with retry + rate-limit handling."""
         _validate_owner_repo(path)
+        path = _safe_api_path(path)
         client = await self._get_client()
         url = f"{self.BASE}/{path.lstrip('/')}" if not path.startswith("http") else path
 

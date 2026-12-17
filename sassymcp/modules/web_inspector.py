@@ -17,6 +17,7 @@ from typing import Any
 
 from sassymcp.modules._security import is_protected_path as _is_protected_path
 from sassymcp.modules._security import validate_path as _validate_path
+from sassymcp.modules._security import safe_async_client, safe_urlopen
 from sassymcp.modules._security import validate_url as _validate_url
 
 
@@ -115,7 +116,7 @@ def register(server):
         if not ok:
             return {"error": err}
         try:
-            import httpx
+            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
         except ImportError:
             import urllib.request
             try:
@@ -123,14 +124,14 @@ def register(server):
                 req.add_header("User-Agent", "SassyMCP-WebInspector/1.0")
                 # urllib blocks; this tool is async, so inline it would stall the
                 # event loop (and every other session) for up to the timeout.
-                resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=10)
+                resp = await asyncio.to_thread(safe_urlopen, req, timeout=10)
                 headers = dict(resp.headers)
                 status = resp.status
             except Exception as e:
                 return {"error": str(e)}
         else:
             try:
-                async with httpx.AsyncClient(follow_redirects=follow_redirects, timeout=15) as client:
+                async with safe_async_client(follow_redirects=follow_redirects, timeout=15) as client:
                     resp = await client.head(url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"})
                     headers = dict(resp.headers)
                     status = resp.status_code
@@ -262,8 +263,8 @@ def register(server):
         if not ok:
             return {"error": err}
         try:
-            import httpx
-            async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
+            async with safe_async_client(follow_redirects=True, timeout=15) as client:
                 resp = await client.get(url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"})
                 headers = {k.lower(): v for k, v in resp.headers.items()}
                 body = resp.text[:50000]
@@ -274,7 +275,7 @@ def register(server):
             def _blocking_fetch() -> tuple[dict, str]:
                 # Both the connect and the body read block - do them together on
                 # the worker thread rather than hopping back to the loop between.
-                with urllib.request.urlopen(req, timeout=15) as r:
+                with safe_urlopen(req, timeout=15) as r:
                     return ({k.lower(): v for k, v in r.headers.items()},
                             r.read(50000).decode("utf-8", errors="replace"))
 
@@ -309,8 +310,8 @@ def register(server):
         if not ok:
             return {"error": err}
         try:
-            import httpx
-            async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
+            async with safe_async_client(follow_redirects=True, timeout=15) as client:
                 resp = await client.get(url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"})
                 body = resp.text
         except ImportError:
@@ -318,7 +319,7 @@ def register(server):
             req = urllib.request.Request(url); req.add_header("User-Agent", "SassyMCP-WebInspector/1.0")
 
             def _blocking_body() -> str:
-                with urllib.request.urlopen(req, timeout=15) as r:
+                with safe_urlopen(req, timeout=15) as r:
                     return r.read().decode("utf-8", errors="replace")
 
             body = await asyncio.to_thread(_blocking_body)
@@ -349,8 +350,8 @@ def register(server):
         if not ok:
             return {"error": err}
         try:
-            import httpx
-            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
+            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
+            async with safe_async_client(follow_redirects=True, timeout=30) as client:
                 start = t.monotonic()
                 resp = await client.get(url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"})
                 elapsed = t.monotonic() - start
@@ -364,7 +365,7 @@ def register(server):
                 # Time the fetch inside the thread so the measurement covers the
                 # request only, not the scheduling delay of the thread hop.
                 s = t.monotonic()
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with safe_urlopen(req, timeout=30) as r:
                     hdrs = {k.lower(): v for k, v in r.headers.items()}
                     payload = r.read()
                 return t.monotonic() - s, hdrs, payload

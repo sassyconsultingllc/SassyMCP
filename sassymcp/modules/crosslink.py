@@ -170,16 +170,22 @@ def _read_messages(sid, channel="default", limit=20, unread_only=True, since="")
     conn = open_db(DB_PATH); conn.row_factory = sqlite3.Row
     q, p = "SELECT * FROM messages WHERE channel=?", [channel]
     if unread_only:
-        # Escape SQL LIKE wildcards in session_id
-        escaped_sid = sid.replace("%", "\\%").replace("_", "\\_")
-        q += " AND read_by NOT LIKE ? ESCAPE '\\'"
-        p.append(f"%{escaped_sid}%")
+        # Exact membership in the comma-separated read_by list. The old
+        # LIKE '%sid%' test treated session "a" as having read anything
+        # session "ab" had read.
+        escaped_sid = sid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        q += " AND (',' || COALESCE(read_by, '') || ',') NOT LIKE ? ESCAPE '\\'"
+        p.append(f"%,{escaped_sid},%")
     if since: q += " AND created_at>?"; p.append(since)
+    try:
+        limit = max(1, min(int(limit), 500))
+    except (TypeError, ValueError):
+        limit = 20
     q += " ORDER BY created_at DESC LIMIT ?"; p.append(limit)
     rows = conn.execute(q, p).fetchall(); msgs = [dict(r) for r in rows]
     for m in msgs:
-        rb = m.get("read_by", "")
-        if sid not in rb:
+        rb = m.get("read_by", "") or ""
+        if sid not in rb.split(","):
             conn.execute("UPDATE messages SET read_by=? WHERE id=?", (f"{rb},{sid}" if rb else sid, m["id"]))
     conn.commit(); conn.close()
     return msgs
@@ -218,6 +224,14 @@ class _Handler(BaseHTTPRequestHandler):
         # without an Origin header) keep working.
         self._deny_detail = ""
         if not _auth_token:
+            # DNS rebinding: a page on evil.example can re-point its own name
+            # at 127.0.0.1 and then make SAME-origin requests (no Origin header
+            # on GET). The Host header still says evil.example, so require a
+            # loopback Host whenever the API runs without a token.
+            host = (self.headers.get("Host", "") or "").rsplit(":", 1)[0].strip("[]").lower()
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                self._deny_detail = "Non-loopback Host refused (no token configured)."
+                return False
             origin = self.headers.get("Origin", "")
             if origin and not _is_loopback_origin(origin):
                 self._deny_detail = (
@@ -267,7 +281,7 @@ class _Handler(BaseHTTPRequestHandler):
         if p.path == "/health": self._json({"status": "ok", "service": "sassymcp-crosslink", "auth_enabled": _auth_token is not None})
         elif p.path == "/sessions": self._json({"sessions": _list_sessions()})
         elif p.path == "/messages":
-            self._json({"messages": _read_messages(qs.get("session_id",["anon"])[0], qs.get("channel",["default"])[0], int(qs.get("limit",["20"])[0]), qs.get("unread",["true"])[0]=="true", qs.get("since",[""])[0])})
+            self._json({"messages": _read_messages(qs.get("session_id",["anon"])[0], qs.get("channel",["default"])[0], qs.get("limit",["20"])[0], qs.get("unread",["true"])[0]=="true", qs.get("since",[""])[0])})
         else: self._json({"error": "Not found"}, 404)
 
     def do_POST(self):
@@ -307,7 +321,16 @@ def register(server):
         _auth_token = token or os.environ.get("SASSYMCP_CROSSLINK_TOKEN", "") or None
         # Default to localhost when no auth — don't expose unauthenticated on LAN
         if not bind:
-            bind = "0.0.0.0" if _auth_token else "127.0.0.1"
+            bind = "0.0.0.0" if _auth_token else "127.0.0.1"  # nosec B104 - only with a token
+        if not _auth_token and bind not in ("127.0.0.1", "localhost", "::1"):
+            _auth_token = None
+            return {
+                "error": f"Refusing to bind {bind} without a token: the queue would be readable and writable by anyone on the network. "
+                "Pass token=... or set SASSYMCP_CROSSLINK_TOKEN.",
+            }
+        if _auth_token and len(_auth_token) < 16:
+            _auth_token = None
+            return {"error": "Crosslink token must be at least 16 characters."}
         _ensure_db()
 
         try:
