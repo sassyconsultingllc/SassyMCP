@@ -1449,6 +1449,9 @@ def _cli_generate_token(argv: list[str]) -> int:
                    help="emit machine-readable JSON")
     args = p.parse_args(argv)
 
+    from sassymcp._service_env import warn_on_token_source_mismatch
+    warn_on_token_source_mismatch(TOKENS_FILE)
+
     scope_list = [s.strip() for s in args.scopes.split(",") if s.strip()]
     token = secrets.token_urlsafe(32)
 
@@ -1500,7 +1503,10 @@ def _cli_generate_token(argv: list[str]) -> int:
         print(f"  Authorization: Bearer {token}")
         print()
         print("Paste this header into your MCP client config.")
-        print("Restart sassymcp.exe so the running server picks it up.")
+        print("A running server picks the new token up on its next "
+              "request (tokens.json is hot-reloaded) — no restart "
+              "needed, unless it runs with a different "
+              "SASSYMCP_HOME or an env token (see warning above).")
     return 0
 
 
@@ -1523,6 +1529,19 @@ def _cli_show_token(argv: list[str]) -> int:
                    help="emit machine-readable JSON")
     args = p.parse_args(argv)
 
+    from sassymcp._service_env import warn_on_token_source_mismatch
+    report = warn_on_token_source_mismatch(TOKENS_FILE)
+    tokens_file = TOKENS_FILE
+    if (
+        report.server_tokens_file is not None
+        and report.server_tokens_file != TOKENS_FILE
+        and os.access(report.server_tokens_file, os.R_OK)
+    ):
+        # Prefer the file the running service actually reads.
+        tokens_file = report.server_tokens_file
+        print(f"Showing tokens from the service's file: {tokens_file}",
+              file=sys.stderr)
+
     env_token = os.environ.get("SASSYMCP_AUTH_TOKEN")
     if env_token:
         if args.json:
@@ -1532,8 +1551,8 @@ def _cli_show_token(argv: list[str]) -> int:
             print(f"Token:  {env_token}")
         return 0
 
-    if not TOKENS_FILE.exists():
-        msg = f"No tokens.json at {TOKENS_FILE}. Run: sassymcp.exe generate-token"
+    if not tokens_file.exists():
+        msg = f"No tokens.json at {tokens_file}. Run: sassymcp.exe generate-token"
         if args.json:
             print(json.dumps({"error": msg}, indent=2))
         else:
@@ -1541,7 +1560,7 @@ def _cli_show_token(argv: list[str]) -> int:
         return 1
 
     try:
-        data = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(tokens_file.read_text(encoding="utf-8"))
     except Exception as e:
         print(f"Error: tokens.json is corrupt ({e})", file=sys.stderr)
         return 2
@@ -1567,7 +1586,7 @@ def _cli_show_token(argv: list[str]) -> int:
             print(f"scopes:    {t.get('scopes')}")
             print(f"token:     {t.get('token')}")
             print()
-        print(f"(stored in {TOKENS_FILE})")
+        print(f"(stored in {tokens_file})")
     return 0
 
 

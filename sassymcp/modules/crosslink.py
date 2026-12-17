@@ -33,6 +33,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from sassymcp._db import open_db
+from sassymcp._names import InvalidNameError, is_valid_name, validate_name
 from sassymcp._paths import CROSSLINK_DB as DB_PATH
 
 DEFAULT_PORT = 9377
@@ -148,10 +149,11 @@ def _post_message(sid, channel, payload, ttl_seconds=0):
     sid_s = str(sid) if sid is not None else ""
     channel_s = str(channel) if channel is not None else ""
     payload_s = payload if isinstance(payload, str) else json.dumps(payload, default=str)
-    if len(sid_s.encode("utf-8")) > _MAX_SHORT_BYTES:
-        raise ValueError(f"session_id exceeds {_MAX_SHORT_BYTES} bytes")
-    if len(channel_s.encode("utf-8")) > _MAX_SHORT_BYTES:
-        raise ValueError(f"channel exceeds {_MAX_SHORT_BYTES} bytes")
+    # Allowlist, not a length cap: channel names are spliced into launch
+    # lines and env vars downstream (offline handoff, hermes_node), and
+    # "joint\n$(calc)" got persisted when only length was checked.
+    validate_name(sid_s, "session_id")
+    validate_name(channel_s, "channel")
     if len(payload_s.encode("utf-8")) > _MAX_PAYLOAD_BYTES:
         raise ValueError(
             f"crosslink payload exceeds {_MAX_PAYLOAD_BYTES} bytes "
@@ -166,6 +168,8 @@ def _post_message(sid, channel, payload, ttl_seconds=0):
 
 
 def _read_messages(sid, channel="default", limit=20, unread_only=True, since=""):
+    validate_name(sid, "session_id")
+    validate_name(channel, "channel")
     _ensure_db()
     conn = open_db(DB_PATH); conn.row_factory = sqlite3.Row
     q, p = "SELECT * FROM messages WHERE channel=?", [channel]
@@ -192,6 +196,7 @@ def _read_messages(sid, channel="default", limit=20, unread_only=True, since="")
 
 
 def _register_session(sid, name="", platform=""):
+    validate_name(sid, "session_id")
     _ensure_db()
     now = datetime.now(UTC).isoformat()
     conn = open_db(DB_PATH)
@@ -278,6 +283,12 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._check_auth(): self._unauthorized(self._deny_detail); return
         p = urlparse(self.path); qs = parse_qs(p.query)
+        try:
+            self._route_get(p, qs)
+        except InvalidNameError as e:
+            self._json({"error": str(e)}, 400)
+
+    def _route_get(self, p, qs):
         if p.path == "/health": self._json({"status": "ok", "service": "sassymcp-crosslink", "auth_enabled": _auth_token is not None})
         elif p.path == "/sessions": self._json({"sessions": _list_sessions()})
         elif p.path == "/messages":
@@ -295,11 +306,14 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(content_len)) if content_len > 0 else {}
         except (json.JSONDecodeError, ValueError):
             body = {}
-        if p.path == "/messages":
-            if not body.get("payload"): self._json({"error": "payload required"}, 400); return
-            self._json(_post_message(body.get("session_id","anon"), body.get("channel","default"), body["payload"]), 201)
-        elif p.path == "/sessions": self._json(_register_session(body.get("session_id",uuid.uuid4().hex[:8]), body.get("name",""), body.get("platform","")), 201)
-        else: self._json({"error": "Not found"}, 404)
+        try:
+            if p.path == "/messages":
+                if not body.get("payload"): self._json({"error": "payload required"}, 400); return
+                self._json(_post_message(body.get("session_id","anon"), body.get("channel","default"), body["payload"]), 201)
+            elif p.path == "/sessions": self._json(_register_session(body.get("session_id",uuid.uuid4().hex[:8]), body.get("name",""), body.get("platform","")), 201)
+            else: self._json({"error": "Not found"}, 404)
+        except InvalidNameError as e:
+            self._json({"error": str(e)}, 400)
 
 
 def register(server):
@@ -375,10 +389,15 @@ def register(server):
 
         payload: message content
         channel: topic/channel name
-        session_id: sender ID (auto-generated if empty)
+        session_id: sender ID, stored verbatim as the message's session_id.
+                    Must match ^[a-z0-9][a-z0-9_-]{0,63}$. A random
+                    "sassymcp-xxxxxx" id is generated ONLY when this is empty;
+                    an invalid id is refused, never replaced.
         ttl_seconds: auto-expire after N seconds (0 = never expire)
         """
         if not session_id: session_id = f"sassymcp-{uuid.uuid4().hex[:6]}"
+        validate_name(session_id, "session_id")
+        validate_name(channel, "channel")
         return _post_message(session_id, channel, payload, ttl_seconds)
 
     @server.tool()
@@ -405,11 +424,18 @@ def register(server):
 
     @server.tool()
     def sassy_crosslink_broadcast(payload: str, session_id: str = "sassymcp") -> dict[str, Any]:
-        """Broadcast a message to ALL known channels."""
+        """Broadcast a message to ALL known channels.
+
+        Channels persisted before name validation existed (e.g. one holding a
+        newline) are skipped and reported, not posted to.
+        """
+        validate_name(session_id, "session_id")
         _ensure_db()
         conn = open_db(DB_PATH)
         channels = [r[0] for r in conn.execute("SELECT DISTINCT channel FROM messages").fetchall()]
         conn.close()
         if not channels: channels = ["default"]
+        skipped = [ch for ch in channels if not is_valid_name(ch)]
+        channels = [ch for ch in channels if is_valid_name(ch)]
         results = [_post_message(session_id, ch, payload) for ch in channels]
-        return {"broadcast_to": channels, "results": results}
+        return {"broadcast_to": channels, "skipped_invalid_channels": skipped, "results": results}

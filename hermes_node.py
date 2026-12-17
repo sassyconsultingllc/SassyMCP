@@ -353,6 +353,13 @@ def preflight():
 
 
 def main():
+    # JOINT_CHANNEL comes from the environment; refuse a bad one at startup
+    # with a clear message rather than on the first reply post.
+    from sassymcp._names import InvalidNameError, validate_name
+    try:
+        validate_name(CHANNEL, "JOINT_CHANNEL")
+    except InvalidNameError as e:
+        sys.exit(f"[hermes-node] {e}")
     _register_session(SELF_ID, name="hermes", platform="ollama")
     preflight()
     mem = MemoryStore()

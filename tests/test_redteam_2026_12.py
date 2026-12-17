@@ -123,8 +123,12 @@ def test_crosslink_read_receipts_are_exact(xl):
     # "a" is a substring of "ab" but a different reader: it must still see the message
     assert len(xl._read_messages("a", "chan")) == 1
     assert len(xl._read_messages("a", "chan")) == 0
-    # LIKE wildcards in a reader id are literal
-    assert len(xl._read_messages("%", "chan")) == 1
+    # LIKE wildcards in a reader id never reach the query: name
+    # validation (PR #65) refuses "%" as a session_id outright
+    from sassymcp._names import InvalidNameError
+
+    with pytest.raises(InvalidNameError):
+        xl._read_messages("%", "chan")
 
 
 def test_crosslink_limit_is_bounded_and_parsed(xl):

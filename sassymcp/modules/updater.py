@@ -59,11 +59,38 @@ def _normalize(v: str) -> tuple[int, ...]:
     return nums + (pre_rank,)
 
 
+def _same_dir(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
 def _in_pipx() -> bool:
-    """Detect whether the running sassymcp was installed via pipx."""
-    # pipx installs into $PIPX_HOME/venvs/<pkg>/ or ~/.local/pipx/venvs/<pkg>/
-    exe = os.path.realpath(sys.executable)
-    return "pipx" in exe.lower() or "/pipx/" in exe
+    """Detect whether the running sassymcp was installed via pipx.
+
+    pipx gives each app its own venv at ``<pipx home>/venvs/<pkg>/``, where
+    the home is ``$PIPX_HOME`` (default ``~/.local/share/pipx``, or
+    ``~/.local/pipx`` on older pipx) or, for ``pipx install --global``,
+    ``$PIPX_GLOBAL_HOME`` (default ``/opt/pipx``).
+
+    Look at the venv (``sys.prefix``), never the resolved interpreter: on
+    Linux/macOS a venv's ``bin/python`` is a symlink to the system Python, so
+    ``realpath(sys.executable)`` lands in ``/usr/bin`` with no trace of pipx.
+    """
+    if sys.prefix == sys.base_prefix:
+        return False  # not in a venv, so not a pipx install
+    prefix = Path(sys.prefix)
+    # pipx writes this file into every venv it manages.
+    if (prefix / "pipx_metadata.json").is_file():
+        return True
+    venvs = prefix.parent
+    if venvs.name != "venvs":
+        return False
+    if venvs.parent.name.lower() == "pipx":
+        return True
+    return any(
+        _same_dir(venvs.parent, os.path.expanduser(home))
+        for home in (os.environ.get("PIPX_HOME"), os.environ.get("PIPX_GLOBAL_HOME"))
+        if home
+    )
 
 
 class Updater:

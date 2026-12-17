@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sassymcp._db import open_db
+from sassymcp._names import validate_name
 from sassymcp._paths import HOME as _HOME
 from sassymcp.modules.crosslink import (
     DB_PATH,
@@ -292,6 +293,10 @@ def mark_client_peers_offline() -> None:
 def delegate_task(peer_id: str, task: str, context: str = "", next_steps: str = "",
                   from_peer: str = "", channel: str = HANDOFF_CHANNEL) -> dict:
     """Post a targeted handoff to one peer. Shared by the MCP tool and the CLI."""
+    # The recipient matches on payload["to"], which never passes through
+    # _post_message's checks, so validate it here; sender and channel are
+    # checked again at the store layer.
+    validate_name(peer_id, "peer_id")
     if not from_peer:
         from_peer = f"peer-{uuid.uuid4().hex[:6]}"
     payload = {
