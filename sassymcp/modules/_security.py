@@ -569,7 +569,7 @@ def validate_command(command: str) -> tuple[bool, str | None]:
     return ok, err
 
 
-def validate_command_tiered(command: str) -> tuple[bool, str, str | None]:
+def _validate_command_tiered_once(command: str) -> tuple[bool, str, str | None]:
     """Block-list scan that distinguishes real matches from string-literal hits.
 
     Returns (ok, tier, error_message).
@@ -640,6 +640,65 @@ def validate_command_tiered(command: str) -> tuple[bool, str, str | None]:
             return ok, tier, err
 
     return True, "", None
+
+
+# ── De-splicing (2026-12-20) ─────────────────────────────────────────
+#
+# The block list and the delete detector match words, and every shell
+# lets a caller split a word without changing what runs:
+#   r""m -rf /     'r'm -rf /     r\m -rf /     r^m (cmd)     r`m (pwsh)
+# Each of those executed `rm -rf /` while both scans saw nothing. These
+# splices never appear in an honest command, so the scans run a second
+# time on a view with them glued back together and the worse verdict
+# wins. Strings that contain anything but word characters are left
+# alone, so `echo "format the disk"` stays a string literal.
+_SPLICE_EMPTY_QUOTES_RE = re.compile(r"(?<=\w)(?:\"\"|'')|(?:\"\"|'')(?=\w)")
+_SPLICE_GLUED_QUOTE_RE = re.compile(r"(?<=\w)([\"'])(\w+)\1|([\"'])(\w+)\3(?=\w)")
+_SPLICE_ESCAPE_RE = re.compile(r"(?<![\\/:\w.\-])([A-Za-z]{1,16})[\\^`]([A-Za-z])")
+_SPLICE_INNER_ESCAPE_RE = re.compile(r"(?<=\w)[\^`](?=\w)")
+
+
+def _desplice(command: str) -> str:
+    prev = None
+    out = command
+    for _ in range(8):
+        if out == prev:
+            break
+        prev = out
+        out = _SPLICE_EMPTY_QUOTES_RE.sub("", out)
+        out = _SPLICE_GLUED_QUOTE_RE.sub(lambda m: m.group(2) or m.group(4) or "", out)
+        out = _SPLICE_ESCAPE_RE.sub(r"\1\2", out)
+        out = _SPLICE_INNER_ESCAPE_RE.sub("", out)
+    return out
+
+
+def validate_command_tiered(command: str) -> tuple[bool, str, str | None]:
+    """Block-list scan; see _validate_command_tiered_once for the tiers.
+
+    Also scans the de-spliced view (see _desplice) and reports a
+    high-tier hit there as high: a spliced keyword is always executed,
+    never a string literal.
+    """
+    result = _validate_command_tiered_once(command)
+    if not result[0] and result[1] == "high":
+        return result
+    spliced = _desplice(command)
+    if spliced != command:
+        alt = _validate_command_tiered_once(spliced)
+        if not alt[0] and alt[1] == "high":
+            return False, "high", f"{alt[2]} (after removing quote/escape splicing)"
+    return result
+
+
+def detect_delete_intent(command: str) -> tuple[bool, str]:
+    """Detect delete intent; also checks the de-spliced view (see _desplice)."""
+    hit = _detect_delete_intent_once(command)
+    if hit[0]:
+        return hit
+    spliced = _desplice(command)
+    if spliced != command:
+        return _detect_delete_intent_once(spliced)
+    return False, ""
 
 
 # ── ADB Input Validation ─────────────────────────────────────────────
@@ -1086,7 +1145,7 @@ def _scan_segment(seg_lower: str, seg_orig: str) -> tuple[bool, str]:
     return False, ""
 
 
-def detect_delete_intent(command: str) -> tuple[bool, str]:
+def _detect_delete_intent_once(command: str) -> tuple[bool, str]:
     """Detect if a command attempts to delete files/directories.
 
     Returns (is_delete, matched_keyword).

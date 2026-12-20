@@ -23,6 +23,11 @@ facing surfaces.
   Also refused: `XAuthLocation`, `PKCS11Provider` / `-I`,
   `SecurityKeyProvider`, and `SSH_ASKPASS` / `SSH_SK_PROVIDER`, which
   run or load a local program. Same RCE class as the 2026-09-19 report.
+- **Security: quote/escape splicing no longer hides blocked or delete
+  commands.** `r""m -rf /`, `'r'm`, `r\m`, `r^m` (cmd) and `` r`m ``
+  (PowerShell) all ran `rm -rf /` while the block list and the delete
+  detector saw nothing. Both now also scan a de-spliced view; honest
+  commands and string literals are unaffected.
 
 - **`show-token` / `generate-token` now detect a systemd-run
   service** (`systemctl show sassymcp`) whose `SASSYMCP_HOME` or
