@@ -212,8 +212,19 @@ def _is_trusted_ssh_config(path: str) -> bool:
     `$HOME/.ssh/config` are recognised, and resolves so that
     `~/.ssh/../../tmp/evil` cannot pose as trusted.
     """
+    # A variable or substitution in the path is expanded by the CALLER's
+    # shell, whose environment this process cannot see: `~/.ssh/$X` with
+    # X=../../tmp/evil looks trusted here and is not. Only the home-dir
+    # prefixes below are resolvable statically; anything else dynamic is
+    # untrusted.
+    for prefix in ("${HOME}", "$HOME", "%USERPROFILE%", "$env:USERPROFILE"):
+        if path[: len(prefix)].lower() == prefix.lower():
+            path = str(Path.home()) + path[len(prefix):]
+            break
+    if any(ch in path for ch in "$`%"):
+        return False
     try:
-        p = Path(os.path.expandvars(path)).expanduser()
+        p = Path(path).expanduser()
         if not p.is_absolute():
             p = Path.cwd() / p
         p = p.resolve(strict=False)
@@ -221,6 +232,262 @@ def _is_trusted_ssh_config(path: str) -> bool:
     except (OSError, ValueError):
         return False
     return p == ssh_dir or ssh_dir in p.parents
+
+
+# ── argv-level layer (2026-12-20) ────────────────────────────────────
+#
+# The regexes above match the RAW text, so any shell spelling that splits
+# the option name survives them while the shell glues it back together:
+#   ssh -o Proxy""Command=calc u@h        (empty quotes)
+#   ssh -o 'Proxy'Command=calc u@h        (adjacent quoted segment)
+#   ssh -o Proxy\Command=calc u@h         (backslash escape)
+#   ssh -o Proxy`Command=calc u@h         (PowerShell escape)
+#   ssh -o Proxy^Command=calc u@h         (cmd.exe escape)
+#   ssh -o $X=calc u@h / -o${IFS}Proxy... (variable in the name position)
+#   ssh -vo ProxyCommand=calc u@h         (bundled short flags)
+#   ssh -F "/tmp/evil" / -vF /tmp/evil    (quoted / bundled config path)
+# The layer below dequotes the command the way a shell does, walks each
+# ssh-family argv with that client's real getopt table, and judges the
+# option VALUE the client will actually receive.
+
+# Local-exec / local-load options beyond _SSH_EXEC_OPTIONS:
+#   PKCS11Provider / SecurityKeyProvider dlopen() a local library;
+#   XAuthLocation is the xauth binary ssh runs for X11 forwarding.
+_SSH_ARGV_EXEC_OPTIONS = _SSH_EXEC_OPTIONS | frozenset({
+    "pkcs11provider", "securitykeyprovider", "xauthlocation",
+})
+
+# getopt tables (OpenSSH 10.x). Flags not listed in either set end the
+# cluster: the client would reject them, so nothing after can matter.
+_SSH_GETOPT = {
+    "ssh": ("1246afgknqstvxyACGKMNTVXY", "BDEFIJLOPQRSWbceilmopw"),
+    "scp": ("346ABCOTpqrsv", "DFJPSXcilo"),
+    "sftp": ("46ACNafpqrv", "BDFJPRSXbcilos"),
+}
+
+# Environment variables naming a program/library the client runs locally.
+_SSH_ENV_EXEC_RE = re.compile(r"\b(?:SSH_ASKPASS|SSH_SK_PROVIDER)\s*=", re.IGNORECASE)
+
+_SHELL_SEPARATORS = frozenset({";", "|", "&", "(", ")", "\n"})
+_DYNAMIC_CHARS = "$`%"
+
+
+def _shell_words(command: str, backslash_escapes: bool = True) -> list[tuple[str, bool]]:
+    """Split like a POSIX shell / cmd.exe would, removing quoting.
+
+    Returns (word, was_quoted) pairs. Separators come back as their own
+    words. `$`, backtick and `%` are KEPT so callers can see that a word
+    is built dynamically. `^` outside quotes is a cmd.exe escape and is
+    dropped. With backslash_escapes=False, `\\` is literal, as it is in
+    cmd.exe and PowerShell (`C:\\Windows\\...\\ssh.exe`). Never raises:
+    unbalanced quotes run to end of input.
+    """
+    words: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    quoted = False
+    in_word = False
+    quote = ""
+    i, n = 0, len(command)
+
+    def flush() -> None:
+        nonlocal buf, quoted, in_word
+        if in_word:
+            words.append(("".join(buf), quoted))
+        buf, quoted, in_word = [], False, False
+
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            else:
+                buf.append(c)
+        elif quote == '"':
+            if c == '"':
+                quote = ""
+            elif c == "\\" and backslash_escapes and i + 1 < n and command[i + 1] in '"\\$`':
+                i += 1
+                buf.append(command[i])
+            else:
+                buf.append(c)
+        elif c in "'\"":
+            quote, quoted, in_word = c, True, True
+        elif (c == "\\" and backslash_escapes) or c == "^":
+            in_word = True
+            if i + 1 < n:
+                i += 1
+                buf.append(command[i])
+        elif c.isspace() and c != "\n":
+            flush()
+        elif c in _SHELL_SEPARATORS:
+            flush()
+            words.append((c, False))
+        else:
+            in_word = True
+            buf.append(c)
+        i += 1
+    flush()
+    return words
+
+
+def _ssh_basename(word: str) -> str:
+    base = word.lstrip("`$(").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base.removesuffix(".exe")
+
+
+def _ssh_family(word: str) -> str | None:
+    """Return the getopt-table key for an ssh-family binary word, else None."""
+    base = _ssh_basename(word)
+    if base not in _SSH_BINARIES:
+        return None
+    return base if base in _SSH_GETOPT else "ssh"
+
+
+def _judge_ssh_value(flag: str, value: str, following: str) -> tuple[bool, str, str]:
+    """Judge the argument the client will receive for -o / -F / -I."""
+    if flag == "F":
+        if not _is_trusted_ssh_config(value):
+            return True, "ssh-exec-option:config-file", (
+                f"ssh would load client config from '{value}', which is "
+                f"outside {Path.home() / '.ssh'} and can set ProxyCommand"
+            )
+        return False, "", ""
+    if flag == "I":
+        return True, "ssh-exec-option:pkcs11provider", (
+            "ssh -I loads a PKCS#11 provider library into the local process; "
+            "set PKCS11Provider in ~/.ssh/config instead"
+        )
+    # flag == "o": ssh splits name from value at the first '=' or whitespace.
+    raw = value.strip()
+    name = re.split(r"[=\s]", raw, maxsplit=1)[0]
+    if any(ch in name for ch in _DYNAMIC_CHARS):
+        return True, "ssh-exec-option:substitution", (
+            "ssh -o option name is built from a variable or substitution the "
+            "local shell expands before ssh parses it, so the resulting option "
+            "(e.g. ProxyCommand) is invisible to this guard. Spell option "
+            "names literally."
+        )
+    lname = name.lower()
+    if lname in _SSH_ARGV_EXEC_OPTIONS:
+        return True, f"ssh-exec-option:{lname}", (
+            f"ssh option '{name}' runs or loads its value on the local machine, "
+            "and that value is invisible to the command interceptor"
+        )
+    if lname == "include":
+        rest = raw[len(name):].lstrip(" \t=")
+        target = rest or following
+        if not _is_trusted_ssh_config(target):
+            return True, "ssh-exec-option:config-file", (
+                f"ssh would load client config from '{target}', which is "
+                f"outside {Path.home() / '.ssh'} and can set ProxyCommand"
+            )
+    return False, "", ""
+
+
+def _walk_ssh_argv(words: list[str], start: int, family: str) -> tuple[bool, str, str]:
+    """Walk one client's argv the way its getopt does."""
+    noarg, witharg = _SSH_GETOPT[family]
+    j, n = start, len(words)
+    seen_dest = False
+    while j < n:
+        w = words[j]
+        if w in _SHELL_SEPARATORS or w == "--":
+            break
+        if w.startswith("-") and len(w) > 1:
+            k = 1
+            while k < len(w):
+                c = w[k]
+                if c in witharg:
+                    value = w[k + 1:]
+                    if not value:
+                        j += 1
+                        value = words[j] if j < n else ""
+                    following = words[j + 1] if j + 1 < n else ""
+                    if c in "oFI" and (family == "ssh" or c != "I"):
+                        hit = _judge_ssh_value(c, value, following)
+                        if hit[0]:
+                            return hit
+                    break
+                if c not in noarg:
+                    break
+                k += 1
+            j += 1
+            continue
+        # ssh restarts getopt once after the destination (`ssh host -o X`)
+        # and stops at the first non-option after that: the remote command.
+        if family == "ssh":
+            if seen_dest:
+                break
+            seen_dest = True
+        j += 1
+    return False, "", ""
+
+
+def _detect_ssh_exec_argv(command: str, depth: int = 0) -> tuple[bool, str, str]:
+    # Judge both readings of `\\`: POSIX escape and Windows path separator.
+    hit = _detect_ssh_exec_argv_once(command, depth, True)
+    if hit[0] or "\\" not in command:
+        return hit
+    return _detect_ssh_exec_argv_once(command, depth, False)
+
+
+def _detect_ssh_exec_argv_once(
+    command: str, depth: int, backslash_escapes: bool,
+) -> tuple[bool, str, str]:
+    pairs = _shell_words(command, backslash_escapes)
+    words = [w for w, _q in pairs]
+    at_cmd_pos = True
+    for idx, (w, was_quoted) in enumerate(pairs):
+        if w in _SHELL_SEPARATORS:
+            at_cmd_pos = True
+            continue
+        family = _ssh_family(w)
+        if family is None and at_cmd_pos and w[:1] in ("$", "`", "%"):
+            # The command word itself is dynamic (`$(echo ssh) -o ...`,
+            # `$SSH -o ...`): it may be an ssh client this guard cannot
+            # name, so hold its argv to the ssh rules.
+            family = "ssh"
+        if family is not None:
+            walk_from = idx + 1
+            if w == "$" and walk_from < len(words) and words[walk_from] == "(":
+                # `$(...) -o X`: the client's argv starts after the `)`.
+                level = 0
+                for k in range(walk_from, len(words)):
+                    if words[k] == "(":
+                        level += 1
+                    elif words[k] == ")":
+                        level -= 1
+                        if level == 0:
+                            walk_from = k + 1
+                            break
+            hit = _walk_ssh_argv(words, walk_from, family)
+            if hit[0]:
+                return hit
+            if _ssh_basename(w) in ("plink", "pscp", "psftp", "putty"):
+                for later in words[idx + 1:]:
+                    if later in _SHELL_SEPARATORS:
+                        break
+                    if later.lower() == "-proxycmd":
+                        return True, "ssh-exec-option:proxycmd", (
+                            "PuTTY -proxycmd runs its value as a local command, "
+                            "the same class as OpenSSH ProxyCommand, and that "
+                            "value is invisible to the command interceptor"
+                        )
+        # A quoted word is a nested command line for `bash -c`, `sh -c`,
+        # `rsync -e`, GIT_SSH_COMMAND=..., `powershell -c` and friends.
+        if was_quoted and depth < 4 and any(ch.isspace() for ch in w):
+            hit = _detect_ssh_exec_argv(w, depth + 1)
+            if hit[0]:
+                return hit
+        # `VAR=value cmd`: the assignment's value can itself be a command.
+        if "=" in w and depth < 4:
+            _name, _eq, val = w.partition("=")
+            if any(ch.isspace() for ch in val):
+                hit = _detect_ssh_exec_argv(val, depth + 1)
+                if hit[0]:
+                    return hit
+        at_cmd_pos = "=" in w and not w.startswith("-") and at_cmd_pos
+    return False, "", ""
 
 
 def detect_ssh_exec_option(command: str) -> tuple[bool, str, str]:
@@ -236,8 +503,21 @@ def detect_ssh_exec_option(command: str) -> tuple[bool, str, str]:
     """
     if not command:
         return False, "", ""
+
+    # argv layer first: it sees what the client will actually receive,
+    # including spellings the raw regexes below cannot.
+    hit = _detect_ssh_exec_argv(command)
+    if hit[0]:
+        return hit
+
     if not _SSH_BINARY_RE.search(command):
         return False, "", ""
+
+    if _SSH_ENV_EXEC_RE.search(command):
+        return True, "ssh-exec-option:askpass", (
+            "SSH_ASKPASS / SSH_SK_PROVIDER name a program or library the ssh "
+            "client runs locally, invisible to the command interceptor"
+        )
 
     if _PLINK_PROXYCMD_RE.search(command):
         return True, "ssh-exec-option:proxycmd", (
