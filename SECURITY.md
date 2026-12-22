@@ -8,11 +8,11 @@
 
 | Version | Support |
 |---------|---------|
-| 1.16.x  | ✅ Fully supported — security fixes issued promptly |
-| < 1.16  | ⚠️ Best-effort only — upgrade to 1.16.x for fixes |
+| 1.21.x  | Fully supported: security fixes issued promptly |
+| < 1.21  | Best-effort only: upgrade to 1.21.x for fixes |
 
 Older lines receive fixes only when the issue is trivially backportable
-and severe. In practice: **upgrade**; the 1.16.x line is where fixes land.
+and severe. In practice: **upgrade**; the 1.21.x line is where fixes land.
 
 ## How to report
 

@@ -50,7 +50,7 @@ The Visual Studio Marketplace listing is not live yet. Sideload `sassymcp-1.16.0
 
 This VS Code extension is MIT licensed (`sassymcp-vscode/LICENSE`).
 
-The SassyMCP Python package and repository root (`LICENSE`) are **Proprietary** — Copyright (c) 2026 Sassy Consulting LLC. The extension wrapping the installer/cockpit is MIT; the server it launches is not.
+The SassyMCP Python package and repository root (`LICENSE`) are licensed under **Apache-2.0**. The extension wrapping the installer/cockpit is MIT.
 
 ## Source
 

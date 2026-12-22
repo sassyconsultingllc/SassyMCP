@@ -38,7 +38,7 @@ Transport:      stdio (primary), HTTP/SSE, HTTPS
 Tool count:     278 (39 modules, 18 groups)
 Platform:       Windows 10/11 (standalone exe), macOS 12+ (universal2), Linux (pip)
 Pricing:        Free (personal use); commercial license required for work use
-License:        Proprietary, source-available. Free for personal use. See LICENSING.md
+License:        Apache-2.0. See LICENSE and LICENSING.md
 Repo:           https://github.com/sassyconsultingllc/SassyMCP
 Homepage:       https://sassyconsultingllc.com/sassymcp   (redirects to the store's SassyMCP section)
 Icon:           (use the bolt logo — see 08-assets-to-capture.md)

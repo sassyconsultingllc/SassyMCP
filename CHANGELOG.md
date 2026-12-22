@@ -9,7 +9,28 @@ All notable changes to SassyMCP. Newest first. Versions follow semver:
 for new user-visible features, PATCH for fixes that don't move buyer-
 facing surfaces.
 
-## [1.21.2] — 2026-12-17 — Token-home mismatch warning + tokens.json hot-reload
+## [Unreleased]
+
+## [1.21.2] — 2026-12-22 — Security hardening, Apache-2.0, fixes for shipped binaries
+
+### Fixed: prebuilt binaries and concurrency
+
+- **10 tools missing on Python 3.11** (the Windows exe and macOS
+  binaries build on 3.11): `memory` and `batch` failed to register
+  because pydantic rejects `typing.TypedDict` below 3.12. Now
+  `typing_extensions.TypedDict`.
+- **Windows audit log dropped entries** under multi-process contention
+  (5 s `msvcrt` poll, then give up). Now a blocking `LockFileEx`.
+- **License signing secret race:** a process losing the first-run
+  create race could read an empty `.license_secret` and sign with an
+  empty HMAC key. Now temp file + fsync + atomic `link()`; an empty
+  value is never used.
+- **SQLite WAL switch** on a new DB could fail with "database is
+  locked" under concurrent first opens. Retried with backoff (5 s).
+- Docker image runs as non-root uid 10001; PR CI runs on Linux,
+  Windows and macOS with Python 3.11 and 3.13.
+
+### Security, auth and tokens
 
 - **Security: ssh local-exec guard now judges the argv ssh receives,
   not the raw text.** Shell spellings that split the option name
@@ -44,35 +65,6 @@ facing surfaces.
   as the 1.21.0 allowed-hosts hot-swap. The
   `SASSYMCP_AUTH_TOKEN` env token still wins, is checked first,
   and remains fixed at process start.
-
-## [1.21.1] — 2026-12-11 — Security: PowerShell injection in three Windows tools
-
-**Windows only (GHSA-47cj-57j4-wx76, high).** Three tools put
-caller-supplied text into PowerShell script source, where a crafted
-value could close the string and run commands. The tool caller is a
-language model, so the realistic trigger is
-prompt injection: content the agent reads steering it to send a toast, check
-a file's permissions, or hand off to the offline node with an
-attacker-chosen string. Doubling `'` was not escaping, because PowerShell
-also ends single-quoted strings at `‘ ’ ‚ ‛` (U+2018–U+201B).
-
-- `sassy_toast` (1.0.0–1.21.0): the .NET fallback, which runs whenever the
-  BurntToast module is not installed, had no PowerShell escaping at all, so
-  a plain `'` broke out. The BurntToast path was bypassable with `’`. The
-  title and message now reach PowerShell only through environment
-  variables.
-- `sassy_file_permissions` (1.0.0–1.21.0): `’` in `path` broke out of
-  `Get-Acl '…'`. The path now arrives through `$env:` and is read with
-  `-LiteralPath`.
-- `sassy_offline_handoff` with `start_node=true` (1.14.4–1.21.0): `channel`
-  went into the PowerShell session's launch line. 1.14.4–1.15.2 used
-  unescaped `"…"`, so `$(…)` ran; 1.16.0–1.21.0 doubled only `'`. The
-  quoting helper now doubles every PowerShell quote character, and control
-  characters in `channel` are refused.
-
-macOS and Linux are unaffected: those branches pass arguments without a
-shell.
-## [Unreleased]
 
 ### Security: December 2026 red-team fixes
 
@@ -116,6 +108,33 @@ shell.
 * Packaging metadata updated: PyPI `license = "Apache-2.0"` (PEP 639,
   `hatchling>=1.27`), MCPB manifest, VS Code extension.
 
+## [1.21.1] — 2026-12-11 — Security: PowerShell injection in three Windows tools
+
+**Windows only (GHSA-47cj-57j4-wx76, high).** Three tools put
+caller-supplied text into PowerShell script source, where a crafted
+value could close the string and run commands. The tool caller is a
+language model, so the realistic trigger is
+prompt injection: content the agent reads steering it to send a toast, check
+a file's permissions, or hand off to the offline node with an
+attacker-chosen string. Doubling `'` was not escaping, because PowerShell
+also ends single-quoted strings at `‘ ’ ‚ ‛` (U+2018–U+201B).
+
+- `sassy_toast` (1.0.0–1.21.0): the .NET fallback, which runs whenever the
+  BurntToast module is not installed, had no PowerShell escaping at all, so
+  a plain `'` broke out. The BurntToast path was bypassable with `’`. The
+  title and message now reach PowerShell only through environment
+  variables.
+- `sassy_file_permissions` (1.0.0–1.21.0): `’` in `path` broke out of
+  `Get-Acl '…'`. The path now arrives through `$env:` and is read with
+  `-LiteralPath`.
+- `sassy_offline_handoff` with `start_node=true` (1.14.4–1.21.0): `channel`
+  went into the PowerShell session's launch line. 1.14.4–1.15.2 used
+  unescaped `"…"`, so `$(…)` ran; 1.16.0–1.21.0 doubled only `'`. The
+  quoting helper now doubles every PowerShell quote character, and control
+  characters in `channel` are refused.
+
+macOS and Linux are unaffected: those branches pass arguments without a
+shell.
 ## [1.21.0] — 2026-12-09 — Critical OAuth consent fix; hot-swappable Host allowlist
 
 ### Security: OAuth consent always requires operator proof
