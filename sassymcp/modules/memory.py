@@ -22,7 +22,9 @@ import logging
 import sqlite3
 import time
 from contextlib import closing
-from typing import TypedDict
+# pydantic (FastMCP's structured-output schema) rejects typing.TypedDict on
+# Python < 3.12; typing_extensions ships with pydantic.
+from typing_extensions import TypedDict
 
 from sassymcp._db import open_db
 from sassymcp._names import slugify, validate_key, validate_name
