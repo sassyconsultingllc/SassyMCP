@@ -11,6 +11,24 @@ facing surfaces.
 
 ## [1.21.2] — 2026-12-17 — Token-home mismatch warning + tokens.json hot-reload
 
+- **Security: ssh local-exec guard now judges the argv ssh receives,
+  not the raw text.** Shell spellings that split the option name
+  (`Proxy""Command`, `'Proxy'Command`, `Proxy\Command`, PowerShell
+  backtick, cmd.exe caret, `$X` / `${IFS}` in the name position),
+  bundled short flags (`-vo`, `-vF`), options after the destination,
+  quoted or variable config paths (`-F "/tmp/x"`, `-F ~/.ssh/$X`),
+  hidden or path-qualified client binaries, and nested command lines
+  (`bash -c`, `rsync -e`, `GIT_SSH_COMMAND`) all reached ssh with a
+  working ProxyCommand while the interceptor passed them as clean.
+  Also refused: `XAuthLocation`, `PKCS11Provider` / `-I`,
+  `SecurityKeyProvider`, and `SSH_ASKPASS` / `SSH_SK_PROVIDER`, which
+  run or load a local program. Same RCE class as the 2026-09-19 report.
+- **Security: quote/escape splicing no longer hides blocked or delete
+  commands.** `r""m -rf /`, `'r'm`, `r\m`, `r^m` (cmd) and `` r`m ``
+  (PowerShell) all ran `rm -rf /` while the block list and the delete
+  detector saw nothing. Both now also scan a de-spliced view; honest
+  commands and string literals are unaffected.
+
 - **`show-token` / `generate-token` now detect a systemd-run
   service** (`systemctl show sassymcp`) whose `SASSYMCP_HOME` or
   `SASSYMCP_AUTH_TOKEN` differs from the invoking shell's, and warn

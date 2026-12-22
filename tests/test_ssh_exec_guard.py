@@ -153,3 +153,104 @@ def test_traversal_out_of_ssh_dir_is_not_trusted():
 def test_empty_and_non_ssh_commands_are_untouched():
     assert detect_ssh_exec_option("")[0] is False
     assert detect_ssh_exec_option("git status")[0] is False
+
+
+# ── argv layer (2026-12-20): shell spellings that split the option name ──
+# Each of these passed validate_command_tiered as clean before the argv
+# layer, while the shell reassembled a working ProxyCommand (or another
+# local-exec option) for ssh. Same RCE class as the 2026-09-19 report.
+ARGV_BYPASSES = [
+    'ssh -o Proxy""Command=calc u@h',
+    "ssh -o 'Proxy'Command=calc u@h",
+    "ssh -o Proxy\\Command=calc u@h",
+    "ssh -o Proxy`Command=calc u@h",
+    "ssh -o Proxy^Command=calc u@h",
+    "X=ProxyCommand; ssh -o $X=calc u@h",
+    'ssh -o "${X}=calc" u@h',
+    "ssh -o${IFS}ProxyCommand=calc u@h",
+    # bundled short flags
+    "ssh -vo ProxyCommand=calc u@h",
+    "ssh -4o ProxyCommand=calc u@h",
+    "sftp -vo ProxyCommand=calc u@h",
+    "ssh -vF /tmp/evil u@h",
+    # quoted / dynamic config paths
+    'ssh -F "/tmp/evil" u@h',
+    "ssh -F ~/.ssh/$X u@h",
+    "ssh -F ~/.ssh/$(echo ../../tmp/e) u@h",
+    "ssh -o Include=~/.ssh/$X u@h",
+    'ssh -o "Include /tmp/x" u@h',
+    # options after the destination (ssh restarts getopt once)
+    "ssh u@h -o ProxyCommand=calc uptime",
+    # obfuscated / hidden client binary
+    's""sh -o ProxyCommand=calc u@h',
+    "$(echo ssh) -o ProxyCommand=calc u@h",
+    "`echo ssh` -o ProxyCommand=calc u@h",
+    "C:\\Windows\\System32\\OpenSSH\\ssh.exe -o Proxy^Command=calc u@h",
+    # nested command lines
+    'bash -c "ssh -o Proxy\\"\\"Command=calc u@h"',
+    "GIT_SSH_COMMAND=\"ssh -o Proxy''Command=calc\" git fetch",
+    'rsync -e "ssh -vo ProxyCommand=calc" a u@h:b',
+    'scp -o Proxy""Command=x a b',
+    'plink -proxy""cmd calc u@h',
+    # options/env that load or run a local program or library
+    "ssh -X -o XAuthLocation=/tmp/evil u@h",
+    "ssh -I /tmp/evil.so u@h",
+    "ssh -o PKCS11Provider=/tmp/e.so u@h",
+    "ssh -o SecurityKeyProvider=/tmp/e.so u@h",
+    "SSH_ASKPASS=/tmp/e SSH_ASKPASS_REQUIRE=force ssh u@h",
+]
+
+ARGV_ALLOWED = [
+    "ssh u@h tail -n 5 /var/log/syslog",
+    "ssh -p 2222 u@h uptime",
+    'ssh -o "StrictHostKeyChecking accept-new" u@h',
+    "ssh -F $HOME/.ssh/config u@h",
+    "ssh -o Include=~/.ssh/extra u@h",
+    "scp -P 2222 ./a u@h:/tmp/",
+    "ssh -L 8080:localhost:80 -N u@h",
+    'ssh -o BatchMode=yes -o ConnectTimeout=5 obsidian@host "systemctl --user status sassymcp"',
+]
+
+
+@pytest.mark.parametrize("command", ARGV_BYPASSES)
+def test_shell_spelling_bypasses_are_refused(command):
+    ok, tier, err = validate_command_tiered(command)
+    assert (ok, tier) == (False, "high"), f"gate allowed: {command!r}"
+    assert err and "ProxyJump" in err
+
+
+@pytest.mark.parametrize("command", ARGV_ALLOWED)
+def test_argv_layer_keeps_ordinary_ssh_working(command):
+    hit, label, _d = detect_ssh_exec_option(command)
+    assert hit is False, f"false positive ({label}): {command}"
+
+
+def test_argv_layer_labels():
+    assert detect_ssh_exec_option('ssh -o Proxy""Command=c u@h')[1] == "ssh-exec-option:proxycommand"
+    assert detect_ssh_exec_option("ssh -o $X=c u@h")[1] == "ssh-exec-option:substitution"
+    assert detect_ssh_exec_option("ssh -o XAuthLocation=/x u@h")[1] == "ssh-exec-option:xauthlocation"
+    assert detect_ssh_exec_option("ssh -I /x.so u@h")[1] == "ssh-exec-option:pkcs11provider"
+
+
+def test_pathological_input_is_bounded():
+    """Nested quoting must not blow up: recursion is depth-capped."""
+    cmd = "ssh u@h " + ('"a ' * 200) + "x" + ('"' * 200)
+    detect_ssh_exec_option(cmd)
+    detect_ssh_exec_option("'" * 10000)
+    detect_ssh_exec_option("\\" * 10000)
+
+
+def test_windows_backslash_config_path_is_judged_by_windows_reading(monkeypatch):
+    """On Windows the POSIX reading strips `\\` out of C:\\Users\\...\\.ssh\\x.
+
+    Simulated on any host: _IS_WINDOWS makes the trust check treat `\\` as
+    a separator, the way Path does on Windows.
+    """
+    from sassymcp.modules import _security
+    monkeypatch.setattr(_security, "_IS_WINDOWS", True)
+    trusted = str(Path.home() / ".ssh" / "config.work").replace("/", "\\")
+    assert detect_ssh_exec_option(f"ssh -F {trusted} user@host")[0] is False
+    # Backslash-dot splicing that a POSIX shell turns into `..` stays refused.
+    escaped = str(Path.home() / ".ssh") + "/\\.\\./\\.\\./tmp/evil"
+    assert detect_ssh_exec_option(f"ssh -F {escaped} user@host")[0] is True
+    assert detect_ssh_exec_option("ssh -F C:\\Temp\\evil user@host")[0] is True
