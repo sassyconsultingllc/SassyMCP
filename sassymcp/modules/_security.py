@@ -441,14 +441,10 @@ def _detect_ssh_exec_argv(command: str, depth: int = 0) -> tuple[bool, str, str]
     hit = _detect_ssh_exec_argv_once(command, depth, True)
     if "\\" not in command:
         return hit
+    # Windows -F / Include paths are handled inside the POSIX pass (it
+    # leaves them to this literal reading unless they collapse to `..`),
+    # so a hit from either reading stands.
     literal = _detect_ssh_exec_argv_once(command, depth, False)
-    if hit[0] and os.name == "nt" and hit[1] == "ssh-exec-option:config-file" and not literal[0]:
-        # On Windows the shells SassyMCP drives (PowerShell, cmd) keep `\`
-        # literal, so `ssh -F C:\Users\me\.ssh\config` names the user's own
-        # config. The POSIX reading strips the separators and sees an
-        # untrusted relative path; only the config-file verdict is relaxed,
-        # and only when the literal reading finds nothing at all.
-        return literal
     return hit if hit[0] else literal
 
 
