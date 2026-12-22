@@ -426,9 +426,17 @@ def _walk_ssh_argv(words: list[str], start: int, family: str) -> tuple[bool, str
 def _detect_ssh_exec_argv(command: str, depth: int = 0) -> tuple[bool, str, str]:
     # Judge both readings of `\\`: POSIX escape and Windows path separator.
     hit = _detect_ssh_exec_argv_once(command, depth, True)
-    if hit[0] or "\\" not in command:
+    if "\\" not in command:
         return hit
-    return _detect_ssh_exec_argv_once(command, depth, False)
+    literal = _detect_ssh_exec_argv_once(command, depth, False)
+    if hit[0] and os.name == "nt" and hit[1] == "ssh-exec-option:config-file" and not literal[0]:
+        # On Windows the shells SassyMCP drives (PowerShell, cmd) keep `\`
+        # literal, so `ssh -F C:\Users\me\.ssh\config` names the user's own
+        # config. The POSIX reading strips the separators and sees an
+        # untrusted relative path; only the config-file verdict is relaxed,
+        # and only when the literal reading finds nothing at all.
+        return literal
+    return hit if hit[0] else literal
 
 
 def _detect_ssh_exec_argv_once(
