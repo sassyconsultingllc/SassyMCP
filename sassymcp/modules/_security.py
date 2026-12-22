@@ -205,6 +205,9 @@ _SSH_BINARY_RE = re.compile(
 )
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
 def _is_trusted_ssh_config(path: str) -> bool:
     """True when `path` resolves inside the user's own ~/.ssh directory.
 
@@ -224,6 +227,8 @@ def _is_trusted_ssh_config(path: str) -> bool:
     if any(ch in path for ch in "$`%"):
         return False
     try:
+        if _IS_WINDOWS:
+            path = path.replace("\\", "/")
         p = Path(path).expanduser()
         if not p.is_absolute():
             p = Path.cwd() / p
@@ -343,10 +348,16 @@ def _ssh_family(word: str) -> str | None:
     return base if base in _SSH_GETOPT else "ssh"
 
 
-def _judge_ssh_value(flag: str, value: str, following: str) -> tuple[bool, str, str]:
-    """Judge the argument the client will receive for -o / -F / -I."""
+def _judge_ssh_value(
+    flag: str, value: str, following: str, skip_paths: bool = False,
+) -> tuple[bool, str, str]:
+    """Judge the argument the client will receive for -o / -F / -I.
+
+    skip_paths: leave -F / Include paths to the other reading (see
+    _detect_ssh_exec_argv).
+    """
     if flag == "F":
-        if not _is_trusted_ssh_config(value):
+        if not skip_paths and not _is_trusted_ssh_config(value):
             return True, "ssh-exec-option:config-file", (
                 f"ssh would load client config from '{value}', which is "
                 f"outside {Path.home() / '.ssh'} and can set ProxyCommand"
@@ -376,7 +387,7 @@ def _judge_ssh_value(flag: str, value: str, following: str) -> tuple[bool, str, 
     if lname == "include":
         rest = raw[len(name):].lstrip(" \t=")
         target = rest or following
-        if not _is_trusted_ssh_config(target):
+        if not skip_paths and not _is_trusted_ssh_config(target):
             return True, "ssh-exec-option:config-file", (
                 f"ssh would load client config from '{target}', which is "
                 f"outside {Path.home() / '.ssh'} and can set ProxyCommand"
@@ -384,7 +395,9 @@ def _judge_ssh_value(flag: str, value: str, following: str) -> tuple[bool, str, 
     return False, "", ""
 
 
-def _walk_ssh_argv(words: list[str], start: int, family: str) -> tuple[bool, str, str]:
+def _walk_ssh_argv(
+    words: list[str], start: int, family: str, skip_paths: bool = False,
+) -> tuple[bool, str, str]:
     """Walk one client's argv the way its getopt does."""
     noarg, witharg = _SSH_GETOPT[family]
     j, n = start, len(words)
@@ -404,7 +417,7 @@ def _walk_ssh_argv(words: list[str], start: int, family: str) -> tuple[bool, str
                         value = words[j] if j < n else ""
                     following = words[j + 1] if j + 1 < n else ""
                     if c in "oFI" and (family == "ssh" or c != "I"):
-                        hit = _judge_ssh_value(c, value, following)
+                        hit = _judge_ssh_value(c, value, following, skip_paths)
                         if hit[0]:
                             return hit
                     break
@@ -435,6 +448,13 @@ def _detect_ssh_exec_argv_once(
     command: str, depth: int, backslash_escapes: bool,
 ) -> tuple[bool, str, str]:
     pairs = _shell_words(command, backslash_escapes)
+    # On Windows, a backslash in a path is a separator for cmd.exe and
+    # PowerShell, so `-F C:/Users/me/.ssh/config` spelled with backslashes
+    # must be judged by the Windows
+    # reading alone (the POSIX reading strips it to `C:Usersme.sshconfig`).
+    # A POSIX-reading path that collapses to a `..` segment is still
+    # judged, so backslash-dot escape tricks under Git Bash stay refused.
+    posix_on_windows = _IS_WINDOWS and backslash_escapes and "\\" in command
     words = [w for w, _q in pairs]
     at_cmd_pos = True
     for idx, (w, was_quoted) in enumerate(pairs):
@@ -460,7 +480,10 @@ def _detect_ssh_exec_argv_once(
                         if level == 0:
                             walk_from = k + 1
                             break
-            hit = _walk_ssh_argv(words, walk_from, family)
+            hit = _walk_ssh_argv(
+                words, walk_from, family,
+                posix_on_windows and ".." not in command.replace("\\", ""),
+            )
             if hit[0]:
                 return hit
             if _ssh_basename(w) in ("plink", "pscp", "psftp", "putty"):

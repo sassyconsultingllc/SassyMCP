@@ -238,3 +238,19 @@ def test_pathological_input_is_bounded():
     detect_ssh_exec_option(cmd)
     detect_ssh_exec_option("'" * 10000)
     detect_ssh_exec_option("\\" * 10000)
+
+
+def test_windows_backslash_config_path_is_judged_by_windows_reading(monkeypatch):
+    """On Windows the POSIX reading strips `\\` out of C:\\Users\\...\\.ssh\\x.
+
+    Simulated on any host: _IS_WINDOWS makes the trust check treat `\\` as
+    a separator, the way Path does on Windows.
+    """
+    from sassymcp.modules import _security
+    monkeypatch.setattr(_security, "_IS_WINDOWS", True)
+    trusted = str(Path.home() / ".ssh" / "config.work").replace("/", "\\")
+    assert detect_ssh_exec_option(f"ssh -F {trusted} user@host")[0] is False
+    # Backslash-dot splicing that a POSIX shell turns into `..` stays refused.
+    escaped = str(Path.home() / ".ssh") + "/\\.\\./\\.\\./tmp/evil"
+    assert detect_ssh_exec_option(f"ssh -F {escaped} user@host")[0] is True
+    assert detect_ssh_exec_option("ssh -F C:\\Temp\\evil user@host")[0] is True
