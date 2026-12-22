@@ -29,9 +29,9 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
@@ -93,7 +93,7 @@ jobs:
           }
 
       - name: Upload exe artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sassymcp-exe
           path: dist/sassymcp.exe
@@ -107,14 +107,14 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
 
       - name: Download exe artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sassymcp-exe
           path: .
@@ -149,7 +149,7 @@ jobs:
           Write-Host "Built $($mcpb.Name) ($([math]::Round($mcpb.Length / 1MB, 1)) MB)"
 
       - name: Upload DXT + MCPB artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sassymcp-dxt
           path: |
@@ -163,9 +163,9 @@ jobs:
     # No `needs:` — the VSIX doesn't depend on the .exe artifact. Build in
     # parallel with build-exe to shave a few minutes off the pipeline.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: npm
@@ -214,7 +214,7 @@ jobs:
           fi
 
       - name: Upload VSIX artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sassymcp-vsix
           path: dist/sassymcp-*.vsix
@@ -245,9 +245,9 @@ jobs:
           - runner: macos-15         # Apple Silicon (arm64)
             arch: arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
@@ -293,7 +293,7 @@ jobs:
           echo "OK (${{ matrix.arch }})"
 
       - name: Upload per-arch artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sassymcp-macos-${{ matrix.arch }}
           path: dist/sassymcp
@@ -305,13 +305,13 @@ jobs:
     needs: build-macos
     steps:
       - name: Download x86_64 build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sassymcp-macos-x86_64
           path: x86_64
 
       - name: Download arm64 build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sassymcp-macos-arm64
           path: arm64
@@ -342,7 +342,7 @@ jobs:
       # signed+notarized, add an Apple Developer ID cert + notarytool step here
       # (needs an Apple Developer account + secrets).
       - name: Upload universal artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sassymcp-macos
           path: dist/sassymcp-macos
@@ -356,10 +356,10 @@ jobs:
     # for verification but never publishes a release.
     if: startsWith(github.ref, 'refs/tags/')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
 
@@ -437,9 +437,9 @@ jobs:
       id-token: write   # OIDC for PyPI Trusted Publishing — no API token needed
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -498,10 +498,10 @@ jobs:
       id-token: write   # OIDC for `mcp-publisher login github-oidc` — no secret needed
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download DXT/MCPB artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sassymcp-dxt
           path: mcpb-artifact
@@ -576,14 +576,14 @@ jobs:
     # require a real tag — workflow_dispatch builds shouldn't auto-publish.
     if: ${{ startsWith(github.ref, 'refs/tags/') && vars.PUBLISH_VSIX == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
 
       - name: Download VSIX
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sassymcp-vsix
           path: dist
