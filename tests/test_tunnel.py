@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import os
 import stat
+import sys
 
 import pytest
 
@@ -61,21 +62,36 @@ def test_extract_tunnel_host(line, expected):
 
 # ── runner with a fake cloudflared ────────────────────────────────────
 
+def _fake_exe(tmp_path, body: str) -> str:
+    """Write `body` as an executable stand-in named cloudflared.
+
+    POSIX: a script with a shebang for this interpreter. Windows cannot
+    exec a shebang script, so the body goes in a .py next to a .cmd shim
+    that runs it with this interpreter.
+    """
+    if os.name == "nt":
+        py = tmp_path / "cloudflared.py"
+        py.write_text(body, encoding="utf-8")
+        shim = tmp_path / "cloudflared.cmd"
+        shim.write_text(f'@"{sys.executable}" "{py}" %*\r\n', encoding="utf-8")
+        return str(shim)
+    script = tmp_path / "cloudflared"
+    script.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+    os.chmod(script, stat.S_IRWXU)
+    return str(script)
+
+
 def _fake_cloudflared(tmp_path, *, exit_code=0, sleep="0.2"):
     """A stand-in cloudflared that prints a tunnel URL then exits."""
-    script = tmp_path / "cloudflared"
-    script.write_text(
-        "#!/usr/bin/env python3\n"
+    return _fake_exe(
+        tmp_path,
         "import sys, time\n"
         "print('2026-11-22T23:00:00Z INF Starting tunnel', flush=True)\n"
         "print('2026-11-22T23:00:00Z INF |  Your quick Tunnel has been created! '\n"
         "      'Visit it at (https://fake-999.trycloudflare.com)', flush=True)\n"
         f"time.sleep({sleep})\n"
         f"sys.exit({exit_code})\n",
-        encoding="utf-8",
     )
-    os.chmod(script, stat.S_IRWXU)
-    return str(script)
 
 
 def test_run_quick_tunnel_allowlists_host(tmp_path, isolated_hosts):
@@ -120,16 +136,10 @@ def test_run_quick_tunnel_missing_binary(isolated_hosts):
 
 
 def test_run_quick_tunnel_no_hostname_note(tmp_path, isolated_hosts):
-    script = tmp_path / "cloudflared"
-    script.write_text(
-        "#!/usr/bin/env python3\n"
-        "print('INF starting, but no URL line', flush=True)\n",
-        encoding="utf-8",
-    )
-    os.chmod(script, stat.S_IRWXU)
+    script = _fake_exe(tmp_path, "print('INF starting, but no URL line', flush=True)\n")
     out = io.StringIO()
     rc = run_quick_tunnel(
-        cloudflared=str(script), out=out, warn_if_port_closed=False,
+        cloudflared=script, out=out, warn_if_port_closed=False,
     )
     assert rc == 0
     assert "no trycloudflare hostname was seen" in out.getvalue()

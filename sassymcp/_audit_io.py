@@ -23,14 +23,14 @@ single OS-level write that is guaranteed atomic w.r.t. other processes.
          POSIX kernels). For the audit-log workload (entries up to a
          few MB) this guarantee holds reliably.
 
-  Windows: msvcrt.locking acquires a byte-range lock on a fixed byte
+  Windows: LockFileEx acquires a byte-range lock on a fixed byte
            (position 0) so every concurrent writer contends on the same
            lock. Locking at "current EOF" after an "ab" open does NOT
            serialize across processes: each process has its own view of
            EOF when opened, so the locks land on different bytes and
            never collide. Position 0 is fixed across processes — the
            lock IS the serialization point. The seek-to-end and write
-           happen inside the critical section. msvcrt allows locking
+           happen inside the critical section. Windows allows locking
            ranges beyond EOF, so this works on empty files.
 
 Windows fsync asymmetry: the Windows branch calls os.fsync after every
@@ -45,23 +45,47 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any
 
-# Windows-only lock-acquisition retry budget. msvcrt's LK_LOCK has a 10s
-# internal timeout and raises OSError("Resource deadlock avoided") on
-# expiry, which under 8-process × ~66ms-per-write contention does trip
-# empirically (1 in 5 runs of the concurrent stress test). Falling through
-# to an unlocked write would corrupt the log — it would race with concurrent
-# locked writes and produce exactly the interleaved bytes this module exists
-# to prevent. Instead use LK_NBLCK (non-blocking, fails fast with EACCES on
-# contention) inside our own retry loop, so we control the budget and never
-# write unlocked. 100×50ms = 5s total — generous enough to ride out an
-# 8-process queue (worst-case ~7×100ms wait), short enough to surface true
-# deadlocks within a test timeout.
-_LOCK_MAX_RETRIES = 100
-_LOCK_RETRY_DELAY = 0.05
+# Windows lock: LockFileEx without LOCKFILE_FAIL_IMMEDIATELY blocks in the
+# kernel until the byte-range lock is granted. The previous msvcrt approach
+# polled LK_NBLCK 100 x 50 ms; under 8-process x fsync-per-write contention a
+# writer could lose every poll and the entry was dropped (seen on GitHub's
+# windows-latest runners in test_append_audit_no_interleaving_under_concurrent_load).
+# A kernel wait has no poll window to lose. The lock is released on
+# UnlockFileEx, on handle close, or when the process exits, so a crashed
+# writer cannot wedge the others.
+_LOCKFILE_EXCLUSIVE_LOCK = 0x2
+
+
+def _win_lock_api():
+    import ctypes
+    from ctypes import wintypes
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    lock = k32.LockFileEx
+    lock.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
+    ]
+    lock.restype = wintypes.BOOL
+    unlock = k32.UnlockFileEx
+    unlock.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
+    ]
+    unlock.restype = wintypes.BOOL
+    return ctypes, _OVERLAPPED, lock, unlock
 
 
 def append_audit(path: Path, entry: dict[str, Any]) -> None:
@@ -82,33 +106,27 @@ def append_audit(path: Path, entry: dict[str, Any]) -> None:
             # data is mid-flight. Position 0 is fixed across processes — the
             # lock IS the serialization point.
             #
-            # msvcrt.locking can lock ranges beyond EOF as virtual byte-range
-            # locks, so this works on a brand-new empty file.
+            # Byte-range locks may lie beyond EOF, so this works on a
+            # brand-new empty file.
             #
-            # If acquisition still fails after the full retry budget, the
+            # If LockFileEx itself fails (not contention: it waits), the
             # OSError propagates. The caller in audit.py wraps in try/except
             # OSError to drop the entry — better to drop than to write
             # unlocked (which would race with concurrent locked writes and
             # produce the interleaved-byte corruption this module exists to
             # prevent — it is not a graceful-degradation path).
-            f.seek(0)
-            for attempt in range(_LOCK_MAX_RETRIES):
-                try:
-                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if attempt < _LOCK_MAX_RETRIES - 1:
-                        time.sleep(_LOCK_RETRY_DELAY)
-                        continue
-                    raise
+            ctypes, overlapped_t, lock_file_ex, unlock_file_ex = _win_lock_api()
+            handle = msvcrt.get_osfhandle(f.fileno())
+            ov = overlapped_t()  # Offset 0: the fixed serialization byte
+            if not lock_file_ex(handle, _LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, ctypes.byref(ov)):
+                raise ctypes.WinError(ctypes.get_last_error())
             try:
                 f.seek(0, 2)  # seek to end inside the critical section
                 f.write(blob)
                 f.flush()
                 os.fsync(f.fileno())
             finally:
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                unlock_file_ex(handle, 0, 1, 0, ctypes.byref(ov))
     else:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:

@@ -43,7 +43,11 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, TypedDict
+from typing import Any
+
+# pydantic (FastMCP's structured-output schema) rejects typing.TypedDict on
+# Python < 3.12; typing_extensions ships with pydantic.
+from typing_extensions import TypedDict
 
 logger = logging.getLogger("sassymcp.batch")
 

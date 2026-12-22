@@ -16,14 +16,18 @@ COPY pyproject.toml README.md LICENSE ./
 COPY sassymcp ./sassymcp
 
 RUN pip install --no-cache-dir . \
-    && mkdir -p /data
+    && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin sassymcp \
+    && mkdir -p /data \
+    && chown sassymcp:sassymcp /data \
+    && chmod 0700 /data
 
 WORKDIR /data
+USER 10001:10001
 
 LABEL org.opencontainers.image.title="SassyMCP" \
       org.opencontainers.image.source="https://github.com/sassyconsultingllc/SassyMCP" \
       org.opencontainers.image.description="SassyMCP stdio server for the Docker MCP catalog" \
-      org.opencontainers.image.licenses="LicenseRef-Proprietary"
+      org.opencontainers.image.licenses="Apache-2.0"
 
 # Docker MCP gateway attaches stdin/stdout. Logs stay on stderr.
 ENTRYPOINT ["sassymcp", "--stdio"]

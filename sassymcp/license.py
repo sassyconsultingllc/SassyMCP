@@ -48,33 +48,86 @@ def _load_signing_secret() -> str:
     if os.environ.get("SASSYMCP_LICENSE_SECRET"):
         return os.environ["SASSYMCP_LICENSE_SECRET"]
     if _SECRET_FILE.exists():
-        try:
-            return _SECRET_FILE.read_text().strip()
-        except Exception:
-            pass
+        existing = _read_secret_file()
+        if existing:
+            return existing
     new_secret = secrets.token_hex(32)
     try:
         _SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(_SECRET_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        logger.warning(f"Could not persist license secret: {e}")
+        return new_secret
+
+    # Publish atomically: write the full secret to a private temp file, then
+    # hard-link it into place. link() fails with FileExistsError if another
+    # process already published, and a reader can never observe the file
+    # half-written. The old O_CREAT|O_EXCL + write left a window where the
+    # loser read an EMPTY file and signed with an empty HMAC key (CI:
+    # test_license_secret_first_run_race on macOS).
+    tmp = _SECRET_FILE.with_name(
+        f"{_SECRET_FILE.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    )
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.write(fd, new_secret.encode())
+            os.fsync(fd)
         finally:
             os.close(fd)
         try:
-            _SECRET_FILE.chmod(0o600)
-        except OSError:
-            pass
-        return new_secret
-    except FileExistsError:
-        # Another process won the create race. Read theirs.
-        try:
-            return _SECRET_FILE.read_text().strip()
-        except Exception as e:
-            logger.warning(f"Could not read license secret after race: {e}")
+            os.link(str(tmp), str(_SECRET_FILE))
             return new_secret
-    except Exception as e:
+        except FileExistsError:
+            pass
+        except OSError:
+            # Filesystem without hard links (FAT/exFAT, some network
+            # shares): fall back to exclusive create. Readers below retry
+            # until the content is present, so the window is covered.
+            try:
+                fd = os.open(str(_SECRET_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, new_secret.encode())
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                return new_secret
+            except FileExistsError:
+                pass
+    except OSError as e:
         logger.warning(f"Could not persist license secret: {e}")
         return new_secret
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+    # Another process won the publish race. Use its secret.
+    winner = _read_secret_file()
+    if winner:
+        return winner
+    logger.warning("Could not read license secret after race; using a process-local secret")
+    return new_secret
+
+
+def _read_secret_file(attempts: int = 40, delay: float = 0.05) -> str:
+    """Read the secret file, waiting briefly if it is momentarily empty.
+
+    Never returns a partially written or empty value as a valid secret:
+    an empty string means "not available", and callers must not sign
+    with it.
+    """
+    for _ in range(attempts):
+        try:
+            value = _SECRET_FILE.read_text().strip()
+        except FileNotFoundError:
+            value = ""
+        except OSError:
+            value = ""
+        if value:
+            return value
+        time.sleep(delay)
+    return ""
 
 
 _SIGNING_SECRET = _load_signing_secret()
