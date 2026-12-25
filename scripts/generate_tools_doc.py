@@ -7,7 +7,7 @@ The reference is generated, not hand-written: it registers every module
 listed in sassymcp/modules/_tool_loader.py TOOL_GROUPS (the same set the
 server loads with SASSYMCP_LOAD_ALL=1), maps each tool to its group via the
 module it was defined in, and emits the curated descriptions from
-sassymcp/tool_descriptions.py. Counts are verified to sum to 278 before the
+sassymcp/tool_descriptions.py. Counts are verified to sum to 289 before the
 file is written; a mismatch aborts loudly so a stale doc can never ship.
 
 Usage (run from the repo root):
@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-EXPECTED_TOOL_COUNT = 278
+EXPECTED_TOOL_COUNT = 289
 
 logging.disable(logging.CRITICAL)
 

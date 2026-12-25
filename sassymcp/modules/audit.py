@@ -188,6 +188,9 @@ _VALUE_SECRET_PATTERNS = (
     re.compile(r"\bAIza[A-Za-z0-9_\-]{35}\b"),         # Google API key
     re.compile(r"\bAKIA[A-Z0-9]{16}\b"),               # AWS access key id
     re.compile(r"\bASIA[A-Z0-9]{16}\b"),               # AWS STS key id
+    # A secret argument inside a JSON payload, such as one operation of
+    # sassy_batch. The closing quote may have been cut off by truncation.
+    re.compile(r'"[^"]*(?:password|secret|token|api_key)[^"]*"\s*:\s*"(?:[^"\\]|\\.)*"?', re.IGNORECASE),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----"),
 )
 

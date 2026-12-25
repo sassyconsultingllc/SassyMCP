@@ -51,6 +51,10 @@ AUDIT_LOG: Path = HOME / "audit.log"
 CROSSLINK_DB: Path = HOME / "crosslink.db"
 SSL_CERT: Path = HOME / "server.crt"
 SSL_KEY: Path = HOME / "server.key"
+# Profiles of the sassy_browser_* tools: cookies of every account signed in
+# there. Downloads sit outside it, because file tools must not read in here.
+BROWSER_DIR: Path = HOME / "browser"
+BROWSER_DOWNLOADS: Path = HOME / "browser-downloads"
 
 # Process supervisor (sassymcp supervise) — single-instance pidfile, the
 # on-disk child registry (crash-survivable source of truth for "what did I
@@ -68,6 +72,8 @@ SUPERVISOR_CMD: Path = HOME / "supervisor.cmd"
 __all__ = [
     "ALLOWED_HOSTS_FILE",
     "AUDIT_LOG",
+    "BROWSER_DIR",
+    "BROWSER_DOWNLOADS",
     "CONFIG_FILE",
     "CROSSLINK_DB",
     "HOME",

@@ -181,7 +181,7 @@ TOOL_GROUPS = {
         "calls_per_minute": 120,
     },
     "core": {
-        "modules": ["fileops", "shell", "ui_automation", "editor", "audit", "session"],
+        "modules": ["fileops", "shell", "ui_automation", "editor", "audit", "session", "desktop_session"],
         "description": "File operations, shell commands, desktop automation, surgical editing, audit logging, persistent terminal sessions",
         "always_load": True,
         "network": "none",
@@ -260,6 +260,14 @@ TOOL_GROUPS = {
         "network": "mixed",
         "max_concurrent": 5,
         "calls_per_minute": 60,
+    },
+    "browser": {
+        "modules": ["browser"],
+        "description": "Drive a separate browser directly, without the mouse, keyboard or screen",
+        "always_load": False,
+        "network": "mixed",
+        "max_concurrent": 5,
+        "calls_per_minute": 120,
     },
     "persona": {
         "modules": ["persona"],

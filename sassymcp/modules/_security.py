@@ -1304,8 +1304,8 @@ def _sensitive_read_roots() -> list[Path]:
     ]
     # SassyMCP's own token store — even read access here is a credential leak
     try:
-        from sassymcp._paths import LICENSE_FILE, TOKENS_FILE
-        roots += [TOKENS_FILE, LICENSE_FILE]
+        from sassymcp._paths import BROWSER_DIR, LICENSE_FILE, TOKENS_FILE
+        roots += [TOKENS_FILE, LICENSE_FILE, BROWSER_DIR]
     except Exception:
         pass
     if os.name == "nt":

@@ -116,13 +116,13 @@ def test_module_registers_no_mcp_tools():
 
 
 def test_metadata_coverage_unchanged():
-    assert len(td.TOOL_DESCRIPTIONS) == 278
-    assert len(ta.TOOL_ANNOTATIONS) == 278
+    assert len(td.TOOL_DESCRIPTIONS) == 289
+    assert len(ta.TOOL_ANNOTATIONS) == 289
 
 
 def test_readonly_membership_matches_annotations():
     ros = tp._read_only_tools()
-    assert len(ros) == 157  # pinned to the curated 1.16.0 count (post spec-gap review)
+    assert len(ros) == 159  # pinned to the curated 1.16.0 count (post spec-gap review)
     assert all(ta.TOOL_ANNOTATIONS[n].get("readOnlyHint") for n in ros)
     # destructive / mutating tools must not be in the safe set
     assert "sassy_shell" not in ros
@@ -291,7 +291,7 @@ def test_panel_get_profile(monkeypatch, tm):
     assert obj["active"] == "full"
     assert obj["session_scoped"] is True
     assert len(obj["profiles"]) == 7
-    assert len(obj["groups"]) == 18
+    assert len(obj["groups"]) == 19
     by_name = {p["name"]: p for p in obj["profiles"]}
     assert by_name["devices"]["tool_count"] is not None
     assert "android" in by_name["devices"]["groups"]

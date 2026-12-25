@@ -18,7 +18,7 @@ reinstalling.
 
 | Concern | Location | Visibility |
 |---|---|---|
-| Tool execution (the 278 tools) | `sassymcp/` (local) | Open, auditable — deliberately boring |
+| Tool execution (the 289 tools) | `sassymcp/` (local) | Open, auditable — deliberately boring |
 | User-safety policy (destructive classifier, protected paths, allow/ask/deny rules) | `sassymcp/policy.py` (local) | Open — the floor no remote decision can override |
 | Remote gate (ask worker, cache, fail-open/closed, audit) | `sassymcp/remote_policy/` (local) | Open — the enforcement mechanics are not the secret |
 | License validation, tier→group mapping, metering, rate limits | `workers/policy-worker/` (Cloudflare) | Private — **this is the part competitors can't see** |

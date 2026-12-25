@@ -11,6 +11,25 @@ facing surfaces.
 
 ## [Unreleased]
 
+### Added: work without taking over the mouse
+
+- **Separate desktop (Linux):** `sassymcp desktop enable` gives GUI tools a
+  virtual screen with its own pointer, keyboard, clipboard and D-Bus session.
+  Watch it with `sassymcp desktop view`. No network port is opened. If it
+  cannot start, GUI tools refuse; they never fall back to the real desktop.
+- **Separate browser (Windows, macOS, Linux):** ten `sassy_browser_*` tools
+  drive Chrome, Chromium, Brave or Edge over a private pipe, with their own
+  profile. Private addresses are blocked on every navigation, redirects and
+  links included. File tools cannot read the profile.
+- `sassy_desktop_status` says which desktop the GUI tools act on.
+
+### Fixed
+
+- **Linux: one GUI tool call could end the server** when Python has no
+  `tkinter`, because `mouseinfo` calls `sys.exit()` on import.
+- **Linux: `window_title` never found a window** in the capture, OCR, watch
+  and diff tools; it was only implemented for Windows.
+
 ## [1.21.2] — 2026-12-22 — Security hardening, Apache-2.0, fixes for shipped binaries
 
 ### Fixed: prebuilt binaries and concurrency
