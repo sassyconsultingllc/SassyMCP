@@ -70,8 +70,8 @@ from sassymcp.modules._tool_loader import TOOL_GROUPS, get_group_for_tool
 # import time via the _validate_profiles() check below.
 _ALL_GROUP_NAMES = (
     "meta", "core", "infrastructure", "android", "iphone", "system",
-    "forensics", "linux", "github_quick", "github_full", "v020", "persona",
-    "utility", "setup", "memory", "updater", "combos", "prompts",
+    "forensics", "linux", "github_quick", "github_full", "v020", "browser",
+    "persona", "utility", "setup", "memory", "updater", "combos", "prompts",
 )
 
 # Forced into every group-based profile (see module docstring).
@@ -80,7 +80,7 @@ ALWAYS_ON_GROUPS = ("meta",)
 PROFILES: dict[str, dict] = {
     "full": {
         "title": "Full Access",
-        "description": "All 18 tool groups. The default on every server start.",
+        "description": "All 19 tool groups. The default on every server start.",
         "groups": list(_ALL_GROUP_NAMES),
     },
     "developer": {
@@ -88,7 +88,7 @@ PROFILES: dict[str, dict] = {
         "description": "Code, GitHub, vision/web, memory, persona, setup, updater. "
                        "No device control, forensics, or remote-Linux tools.",
         "groups": ["meta", "core", "infrastructure", "utility", "github_quick",
-                   "github_full", "v020", "memory", "persona", "setup", "updater"],
+                   "github_full", "v020", "browser", "memory", "persona", "setup", "updater"],
     },
     "forensics": {
         "title": "Forensics",

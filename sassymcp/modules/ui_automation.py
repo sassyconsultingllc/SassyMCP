@@ -17,7 +17,7 @@ import asyncio
 import json
 from typing import Any
 
-from sassymcp import _platform
+from sassymcp import _desktop, _platform
 from sassymcp.modules._security import is_protected_path as _is_protected_path
 from sassymcp.modules._security import validate_path as _validate_path
 
@@ -275,7 +275,6 @@ def register(server):
             if monitors and monitor < len(monitors):
                 m = monitors[monitor]
                 kwargs["region"] = (m["left"], m["top"], m["width"], m["height"])
-        import pyautogui
-        img = pyautogui.screenshot(**kwargs)
+        img = _desktop.screenshot(**kwargs)
         img.save(path)
         return f"Screenshot saved to {path} ({img.size[0]}x{img.size[1]})"

@@ -581,6 +581,13 @@ def audit_tool(fn):
         except Exception:
             pass
 
+        # Isolated desktop asked for but not running: refuse, never fall back
+        # to the user's own mouse and keyboard.
+        from sassymcp import _desktop
+        if _desktop.is_gui_tool(fn) and (why := _desktop.refusal()):
+            _audit_refusal(log_tool_call, tool_name, "isolated desktop unavailable")
+            raise ToolError(json.dumps({"error": why, "tool": tool_name, "retryable": False}))
+
         acquired = False
         if _rate_limiter and group:
             try:
@@ -942,6 +949,9 @@ def _reexec_process() -> None:
         sys.stderr.flush()
     except Exception:
         pass
+    # exec keeps children and environment: hand back the user's DISPLAY first.
+    from sassymcp import _desktop
+    _desktop.stop()
     try:
         os.execv(argv[0], argv)
     except Exception as e:
@@ -1790,6 +1800,9 @@ def _dispatch_subcommand() -> int | None:
     if sub == "supervise":
         from sassymcp.supervisor import main as _supervise_main
         return _supervise_main(sys.argv[2:])
+    if sub == "desktop":
+        from sassymcp._desktop import main as _desktop_main
+        return _desktop_main(sys.argv[2:])
     if sub == "mesh":
         return _cli_mesh(sys.argv[2:])
     if sub in ("setup", "wizard"):
@@ -1817,7 +1830,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=f"SassyMCP Server v{__version__}",
-        epilog="Subcommands: setup | install | supervise | mesh | generate-token | show-token | "
+        epilog="Subcommands: setup | install | supervise | desktop | mesh | generate-token | show-token | "
                "allow-host | deny-host | list-hosts | tunnel  "
                "(e.g. `sassymcp.exe setup` opens the interactive wizard; "
                "`sassymcp tunnel` starts a quick tunnel and auto allow-lists it)\n"
@@ -1909,6 +1922,10 @@ def main():
             )
     except Exception as _e:
         logger.debug(f"Tools bootstrap skipped: {_e}")
+
+    # Before any module can import a GUI library: those bind to $DISPLAY once.
+    from sassymcp import _desktop
+    _desktop.start()
 
     # Load everything
     _load_modules()

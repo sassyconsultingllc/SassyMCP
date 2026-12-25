@@ -193,8 +193,10 @@ def register(server):
                 return {"status": "failed",
                                    "error": "No notifier found (install libnotify / notify-send)."}
             try:
+                from sassymcp import _desktop
                 proc = await asyncio.create_subprocess_exec(
-                    *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    # The user's own session, not the isolated desktop.
+                    *argv, env=_desktop.host_env(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                 _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
                 if proc.returncode == 0:
                     return {"status": "sent", "method": method, "title": title}

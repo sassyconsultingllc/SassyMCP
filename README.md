@@ -7,7 +7,7 @@
 
 **One MCP server to replace them all.**
 
-**278 tools | 39 modules | 18 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
+**289 tools | 41 modules | 19 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
 
 *Last updated: 2026-11-08 — v1.18.0 | Apache-2.0, every tool included*
 
@@ -53,7 +53,7 @@ SassyMCP replaces **75+ individual MCP servers** — including [Desktop Commande
 
 ## Licensing
 
-**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 278 tools; there is no free/pro split and nothing is gated.
+**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 289 tools; there is no free/pro split and nothing is gated.
 
 Apache-2.0 also gives you an explicit patent grant from the contributors, and asks that redistributions keep the [LICENSE](LICENSE) and [NOTICE](NOTICE) files. Plain-English details are in [LICENSING.md](LICENSING.md).
 
@@ -125,6 +125,7 @@ The supervisor owns the runtime tree and makes it self-healing and **orphan-proo
 | **Vision** | 8 | v020 | Screen capture, OCR, dynamic glance/watch/diff |
 | **AppLauncher** | 6 | v020 | Launch apps, focus/close/resize/snap windows |
 | **WebInspector** | 5 | v020 | Security headers, URL screenshots, tech stack detection |
+| **Browser** | 10 | browser | Drive a separate browser directly: read pages, click, type, upload, tabs |
 | **Crosslink** | 7 | v020 | Cross-session messaging via HTTP API + SQLite |
 | **Coordination** | 4 | v020 | Multi-agent coordination board and peer delegation |
 | **Linux** | 1 | linux | Remote SSH execution via plink/OpenSSH |
@@ -132,7 +133,7 @@ The supervisor owns the runtime tree and makes it self-healing and **orphan-proo
 | **Prompts** | 0 | prompts | MCP slash-menu shortcuts (no tools — prompts only) |
 | **SelfMod** | 0 | — | Retired stub — self-modification removed (no tools) |
 
-*Counts generated from the registered tool set (278 tools across 39 modules, 18 groups; the `prompts` group exposes MCP prompts rather than tools).*
+*Counts generated from the registered tool set (289 tools across 41 modules, 19 groups; the `prompts` group exposes MCP prompts rather than tools).*
 
 *Full per-tool reference (generated): [docs/TOOLS.md](docs/TOOLS.md).*
 
@@ -280,6 +281,49 @@ binds `127.0.0.1` only and needs the per-install token in
 `panel.enabled` / `SASSYMCP_PANEL=1` to launch it at boot), then open the
 printed `http://127.0.0.1:8765/?token=…` URL.
 
+## Keeping your mouse and keyboard
+
+By default the GUI tools use the desktop you are sitting at, so they move your
+mouse and take your focus. An extra workspace does not change that: all
+workspaces share one pointer and one keyboard. Two features avoid it.
+
+**A separate browser** (Windows, macOS, Linux). The `sassy_browser_*` tools
+control Chrome, Chromium, Brave or Edge directly and off-screen. Nothing on
+your desktop moves. It keeps its own profile in `~/.sassymcp/browser`, so it
+reaches only the accounts you sign in to there. `sassy_browser_signin` opens a
+normal window for you to do that by hand. Enable the group with
+`SASSYMCP_GROUPS=...,browser` or `SASSYMCP_LOAD_ALL=1`.
+
+**A separate desktop** (Linux). GUI tools, and every app and command SassyMCP
+starts, get a virtual screen with its own pointer, keyboard and clipboard.
+
+```bash
+sassymcp desktop enable    # then restart SassyMCP
+sassymcp desktop view      # watch it; add --control to take over
+sassymcp desktop disable
+```
+
+It needs TigerVNC (`apt install tigervnc-standalone-server tigervnc-viewer`)
+or, without the viewer, Xvfb. A window manager such as openbox or xfwm4 is
+used when installed. No network port is opened: the viewer connects through a
+socket only your user can open. If the desktop cannot start, GUI tools refuse
+instead of falling back to your screen. Each SassyMCP process gets its own.
+
+This prevents interference. It is not a sandbox: SassyMCP still runs as you
+and can reach your files. An app that allows one instance per profile, such as
+Firefox, needs a second profile there while it is open on your own desktop.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `desktop.mode` | `shared` | `shared` or `isolated` |
+| `desktop.backend` | `auto` | `xvnc`, `xvfb`, or `xephyr` for a window on your desktop |
+| `desktop.size` | `1600x900` | Screen size |
+| `desktop.wm` | `auto` | Window manager, or `none` |
+| `browser.path` | detect | Browser executable |
+| `browser.profile` | `default` | Profile name; two processes cannot share one |
+| `browser.allowPrivate` | `false` | Allow localhost and LAN pages |
+| `browser.idleMinutes` | `15` | Close when unused; `0` never |
+
 ## Tool profiles
 
 Tool profiles gate which tools an MCP session can see (`tools/list`) and
@@ -293,7 +337,7 @@ gate.
 | Profile | Tool groups |
 |---------|-------------|
 | `full` | All 18 groups (default on every start) |
-| `developer` | meta, core, infrastructure, utility, github_quick, github_full, v020, memory, persona, setup, updater |
+| `developer` | meta, core, infrastructure, utility, github_quick, github_full, v020, browser, memory, persona, setup, updater |
 | `forensics` | meta, core, infrastructure, forensics, utility, system, memory |
 | `devices` | meta, core, infrastructure, android, iphone, utility, memory |
 | `sysadmin` | meta, core, infrastructure, system, linux, utility, memory, updater |
@@ -394,6 +438,7 @@ SASSYMCP_GROUPS=core,github_quick,android,v020 uv run sassymcp
 | `android` | adb, phone_screen | No |
 | `system` | network_audit, process_manager, security_audit, registry, bluetooth, eventlog, clipboard | No |
 | `v020` | vision, app_launcher, web_inspector, crosslink | No |
+| `browser` | browser | No |
 | `linux` | linux | No |
 
 ## Install
@@ -671,6 +716,7 @@ The legacy `personal/autostart-bridge.bat` + `personal/register-autostart.ps1` t
 | `SASSYMCP_LOAD_ALL=1` | Load every tool group |
 | `SASSYMCP_GROUPS=core,android` | Load specific groups |
 | `SASSYMCP_AUTH_TOKEN=xxx` | Bearer token for HTTP auth |
+| `SASSYMCP_DESKTOP=isolated` | Give GUI tools their own desktop (Linux); overrides `desktop.mode` |
 | `SASSYMCP_DEV=1` | Enable live reload (dev mode) |
 | `SASSYMCP_NO_UPDATE_CHECK=1` | Disable the startup update check (no GitHub API call) |
 | `SASSYMCP_HOME=/path/to/dir` | Override the per-user state dir (default `~/.sassymcp`). Required when running multiple instances on one machine. |

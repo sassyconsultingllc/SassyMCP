@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.sassyconsultingllc/sassymcp",
   "title": "SassyMCP",
-  "description": "One MCP server that replaces 75+ — 278 tools in a single exe, smart-loaded.",
+  "description": "One MCP server that replaces 75+ — 289 tools in a single exe, smart-loaded.",
   "version": "1.16.0",
   "repository": {
     "url": "https://github.com/sassyconsultingllc/SassyMCP",

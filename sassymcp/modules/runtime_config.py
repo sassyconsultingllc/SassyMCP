@@ -76,6 +76,25 @@ _DEFAULTS = {
     # http.liveReload: watch config.json and apply changes without a manual
     # restart (SASSYMCP_NO_CONFIG_WATCH=1 disables the watcher entirely).
     "http.liveReload": True,
+    # ── Separate desktop (sassymcp._desktop, Linux) ───────────────────
+    # desktop.mode: "shared" (GUI tools use the user's own mouse, keyboard
+    #   and screen) or "isolated" (they get a private virtual display).
+    #   SASSYMCP_DESKTOP overrides it. Read once, at startup.
+    "desktop.mode": "shared",
+    # desktop.backend: "auto" (xvnc, then xvfb), "xvnc", "xvfb" or "xephyr".
+    "desktop.backend": "auto",
+    "desktop.size": "1600x900",
+    # desktop.wm: "auto", "none", or a window manager name.
+    "desktop.wm": "auto",
+    # ── Browser tools (sassymcp.modules.browser) ──────────────────────
+    # browser.path: Chrome/Chromium/Edge/Brave executable. Empty = detect.
+    "browser.path": "",
+    # browser.profile: name of the browser profile SassyMCP keeps for itself.
+    "browser.profile": "default",
+    # browser.allowPrivate: allow pages on localhost and the LAN.
+    "browser.allowPrivate": False,
+    # browser.idleMinutes: close an unused browser after this long. 0 = never.
+    "browser.idleMinutes": 15,
 }
 
 _config: dict = {}

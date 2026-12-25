@@ -37,7 +37,7 @@ a = Analysis(
     [os.path.join(project_root, 'sassymcp', 'server.py')],
     pathex=[project_root],
     binaries=[],
-    datas=[],
+    datas=[('sassymcp/_browser_page.js', 'sassymcp')],
     hiddenimports=[
         # License + monetization (v1.6)
         'sassymcp.license',
@@ -51,6 +51,12 @@ a = Analysis(
         # _jobctl is pure ctypes/stdlib (no pywin32), so nothing else to add.
         'sassymcp.supervisor',
         'sassymcp._jobctl',
+        # Separate desktop and browser control
+        'sassymcp._desktop',
+        'sassymcp._linuxwm',
+        'sassymcp._cdp',
+        'sassymcp.modules.browser',
+        'sassymcp.modules.desktop_session',
         # Core
         'sassymcp.modules.fileops',
         'sassymcp.modules.shell',
