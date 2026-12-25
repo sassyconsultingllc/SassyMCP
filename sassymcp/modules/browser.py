@@ -141,7 +141,11 @@ class Controller:
             browser.close()
             self.browser = None
             detail = browser.log_tail()
-            if "existing browser session" in detail or "SingletonLock" in detail:
+            # A second browser on one profile hands over to the first and
+            # exits. On Windows it does so silently, but the first one holds
+            # "lockfile" there for as long as it runs.
+            if ("existing browser session" in detail or "SingletonLock" in detail
+                    or (os.name == "nt" and (profile / "lockfile").exists())):
                 raise BrowserError(
                     f"browser profile {profile.name!r} is in use, by another SassyMCP or a "
                     "sign-in window. Close it, or set another browser.profile") from None
