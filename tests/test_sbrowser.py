@@ -465,8 +465,13 @@ def _client_frame(peer: socket.socket) -> tuple[int, bytes]:
 def test_what_the_client_sends_is_masked_binary():
     ws, peer = _pair()
     for size in (5, 300, 70000):
-        ws.send(b"z" * size)
+        # Send from a thread: the peer reads only afterwards, and a 70 KB
+        # frame does not fit in macOS's default socket buffer.
+        sender = threading.Thread(target=ws.send, args=(b"z" * size,))
+        sender.start()
         assert _client_frame(peer) == (0x2, b"z" * size)
+        sender.join(5)
+        assert not sender.is_alive()
 
 
 def test_receive_joins_fragments_and_answers_a_ping_in_between():
