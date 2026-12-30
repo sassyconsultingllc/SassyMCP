@@ -35,6 +35,15 @@ logger = logging.getLogger("sassymcp.memory")
 MEMORY_DB = _SASSY_HOME / "memory.db"
 
 
+def _clamp_limit(limit: int, cap: int) -> int:
+    """1..cap. SQLite reads a negative LIMIT as "no limit", so min() alone
+    turned limit=-1 into an uncapped query."""
+    try:
+        return max(1, min(int(limit), cap))
+    except (TypeError, ValueError):
+        return cap
+
+
 def _open() -> sqlite3.Connection:
     """Fresh WAL connection with Row factory. See MemoryStore docstring."""
     conn = open_db(MEMORY_DB)
@@ -85,15 +94,18 @@ class MemoryStore:
         now = time.time()
         tag_str = ",".join(tags) if tags else ""
         with closing(_open()) as conn:
+            # One write transaction + an upsert. SELECT-then-INSERT let two
+            # processes both see "no row" and the loser die on the PRIMARY
+            # KEY; BEGIN IMMEDIATE takes the write lock before the read, and
+            # ON CONFLICT makes the statement itself safe either way.
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT key FROM memories WHERE key=?", (key,)).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE memories SET value=?, tags=?, priority=?, project=?, updated_at=? WHERE key=?",
-                    (value, tag_str, priority, project, now, key))
-            else:
-                conn.execute(
-                    "INSERT INTO memories (key, value, tags, priority, project, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
-                    (key, value, tag_str, priority, project, now, now))
+            conn.execute(
+                "INSERT INTO memories (key, value, tags, priority, project, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, tags=excluded.tags, "
+                "priority=excluded.priority, project=excluded.project, updated_at=excluded.updated_at",
+                (key, value, tag_str, priority, project, now, now))
             conn.commit()
         return {"key": key, "action": "updated" if existing else "created"}
 
@@ -431,7 +443,7 @@ def register(server):
         priority: filter by priority level
         """
         tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
-        results = _memory.search(query, tag_list, project, priority, min(limit, 50))
+        results = _memory.search(query, tag_list, project, priority, _clamp_limit(limit, 50))
         return SearchResult(count=len(results), results=results)
 
     @server.tool()
@@ -469,7 +481,7 @@ def register(server):
     @server.tool()
     def sassy_memory_milestones(project: str = "", limit: int = 20) -> MilestonesResult:
         """View recent milestones, optionally filtered by project."""
-        milestones = _memory.get_milestones(project, min(limit, 100))
+        milestones = _memory.get_milestones(project, _clamp_limit(limit, 100))
         return MilestonesResult(count=len(milestones), milestones=milestones)
 
     @server.tool()

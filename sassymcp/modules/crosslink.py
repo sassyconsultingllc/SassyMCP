@@ -28,7 +28,7 @@ import sqlite3
 import threading
 import uuid
 from datetime import UTC, datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -187,10 +187,18 @@ def _read_messages(sid, channel="default", limit=20, unread_only=True, since="")
         limit = 20
     q += " ORDER BY created_at DESC LIMIT ?"; p.append(limit)
     rows = conn.execute(q, p).fetchall(); msgs = [dict(r) for r in rows]
+    # One atomic statement per row: the append is computed from the row's
+    # CURRENT read_by inside SQLite. Writing back a value derived from the
+    # SELECT above lost the other reader's mark when two sessions read the
+    # same message concurrently.
+    read_mark = f"%,{sid.replace(chr(92), chr(92) * 2).replace('%', chr(92) + '%').replace('_', chr(92) + '_')},%"
     for m in msgs:
-        rb = m.get("read_by", "") or ""
-        if sid not in rb.split(","):
-            conn.execute("UPDATE messages SET read_by=? WHERE id=?", (f"{rb},{sid}" if rb else sid, m["id"]))
+        conn.execute(
+            "UPDATE messages SET read_by = CASE WHEN COALESCE(read_by, '') = '' "
+            "THEN ? ELSE read_by || ',' || ? END "
+            "WHERE id=? AND (',' || COALESCE(read_by, '') || ',') NOT LIKE ? ESCAPE '\\'",
+            (sid, sid, m["id"], read_mark),
+        )
     conn.commit(); conn.close()
     return msgs
 
@@ -212,7 +220,23 @@ def _list_sessions():
     conn.close(); return [dict(r) for r in rows]
 
 
+class _Server(ThreadingHTTPServer):
+    """One thread per connection, so a client that connects and sends nothing
+    cannot stall every other request behind it. Threads are daemons: they
+    never keep the process alive at shutdown."""
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+# Serialises start/stop: both are check-then-act on the module globals.
+_server_lock = threading.Lock()
+
+
 class _Handler(BaseHTTPRequestHandler):
+    # Socket timeout for each connection (StreamRequestHandler applies it):
+    # an idle or stalled peer is dropped instead of holding a thread forever.
+    timeout = 10
+
     def log_message(self, *a): pass
 
     def _check_auth(self) -> bool:
@@ -298,7 +322,11 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._check_auth(): self._unauthorized(self._deny_detail); return
         p = urlparse(self.path)
-        content_len = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            content_len = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            self._json({"error": "invalid Content-Length"}, 400)
+            return
         if content_len > 1_048_576:  # 1MB max
             self._json({"error": "payload too large"}, 413)
             return
@@ -306,6 +334,10 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(content_len)) if content_len > 0 else {}
         except (json.JSONDecodeError, ValueError):
             body = {}
+        if not isinstance(body, dict):
+            # Valid JSON that is not an object ([1], "x", 5) has no fields.
+            self._json({"error": "request body must be a JSON object"}, 400)
+            return
         try:
             if p.path == "/messages":
                 if not body.get("payload"): self._json({"error": "payload required"}, 400); return
@@ -314,6 +346,12 @@ class _Handler(BaseHTTPRequestHandler):
             else: self._json({"error": "Not found"}, 404)
         except InvalidNameError as e:
             self._json({"error": str(e)}, 400)
+
+
+def _bound_port() -> int | None:
+    """Port the HTTP API is actually listening on, or None when stopped."""
+    instance = _server_instance
+    return instance.server_address[1] if instance is not None else None
 
 
 def register(server):
@@ -328,9 +366,13 @@ def register(server):
         Endpoints: GET /health, GET/POST /sessions, GET/POST /messages.
         Auth: Authorization: Bearer <token> header or ?token=<token> query param.
         """
+        with _server_lock:
+            return _start_locked(port, bind, token)
+
+    def _start_locked(port: int, bind: str, token: str) -> dict[str, Any]:
         global _server_thread, _server_instance, _auth_token
         if _server_instance is not None:
-            return {"status": "already_running", "port": port}
+            return {"status": "already_running", "port": _server_instance.server_address[1]}
 
         _auth_token = token or os.environ.get("SASSYMCP_CROSSLINK_TOKEN", "") or None
         # Default to localhost when no auth — don't expose unauthenticated on LAN
@@ -348,9 +390,11 @@ def register(server):
         _ensure_db()
 
         try:
-            _server_instance = HTTPServer((bind, port), _Handler)
+            _server_instance = _Server((bind, port), _Handler)
             _server_thread = threading.Thread(target=_server_instance.serve_forever, daemon=True)
             _server_thread.start()
+            # The port actually bound: port=0 asks the OS to pick one.
+            port = _server_instance.server_address[1]
 
             # Get LAN IP for convenience
             import socket
@@ -379,9 +423,17 @@ def register(server):
     def sassy_crosslink_stop() -> dict[str, Any]:
         """Stop the Crosslink HTTP API server."""
         global _server_thread, _server_instance, _auth_token
-        if _server_instance is None: return {"status": "not_running"}
-        _server_instance.shutdown(); _server_instance = None; _server_thread = None; _auth_token = None
-        return {"status": "stopped"}
+        with _server_lock:
+            if _server_instance is None: return {"status": "not_running"}
+            instance, thread = _server_instance, _server_thread
+            _server_instance = None; _server_thread = None; _auth_token = None
+            instance.shutdown()
+            # shutdown() only stops serve_forever(); the listening socket
+            # stays bound (and the port unusable) until server_close().
+            instance.server_close()
+            if thread is not None:
+                thread.join(timeout=5)
+            return {"status": "stopped"}
 
     @server.tool()
     def sassy_crosslink_send(payload: str, channel: str = "default", session_id: str = "", ttl_seconds: int = 0) -> dict[str, Any]:
@@ -414,7 +466,7 @@ def register(server):
         total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         channels = [r[0] for r in conn.execute("SELECT DISTINCT channel FROM messages").fetchall()]
         conn.close()
-        return {"server_running": _server_instance is not None, "port": DEFAULT_PORT if _server_instance else None, "db": str(DB_PATH), "total_messages": total, "channels": channels, "sessions": _list_sessions()}
+        return {"server_running": _server_instance is not None, "port": _bound_port(), "db": str(DB_PATH), "total_messages": total, "channels": channels, "sessions": _list_sessions()}
 
     @server.tool()
     def sassy_crosslink_register(session_id: str = "", name: str = "", platform: str = "") -> dict[str, Any]:

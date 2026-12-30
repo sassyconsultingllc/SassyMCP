@@ -22,6 +22,7 @@ context window cleaner.
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,20 @@ try:
     _register_hooks()
 except Exception as e:
     logger.warning("combos: hook registration failed: %s", e)
+
+
+# "<path>:<line>: <text>" as emitted by sassy_search_files. The path may
+# itself contain colons (a Windows drive letter, "C:\\proj\\a.py:12: hit"), so
+# the line number is the first ":<digits>: " group, not the second field.
+_GREP_LINE_RE = re.compile(r"^(?P<path>.*?):(?P<line>\d+)(?:: |:?$)")
+
+
+def _parse_grep_line(ln: str) -> tuple[str, int] | None:
+    """(path, line_number) from one sassy_search_files content match."""
+    m = _GREP_LINE_RE.match(ln)
+    if not m or not m.group("path"):
+        return None
+    return m.group("path"), int(m.group("line"))
 
 
 def register(server):
@@ -294,15 +309,9 @@ def register(server):
             for ln in search_result.splitlines():
                 if not ln or ln.startswith("No matches"):
                     continue
-                # "<path>:<line>: <text>"
-                parts = ln.split(":", 2)
-                if len(parts) >= 2:
-                    file_path = parts[0]
-                    try:
-                        line_no = int(parts[1])
-                    except ValueError:
-                        continue
-                    matches_list.append({"path": file_path, "line": line_no})
+                hit = _parse_grep_line(ln)
+                if hit:
+                    matches_list.append({"path": hit[0], "line": hit[1]})
             search_result = json.dumps({"matches": matches_list})
 
         # search_result is a JSON string from the underlying tool; parse it.

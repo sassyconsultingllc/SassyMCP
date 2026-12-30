@@ -16,8 +16,10 @@ import shutil
 import time
 from pathlib import Path
 
+from sassymcp._atomic import atomic_write_bytes
 from sassymcp.modules import audit as _audit
 from sassymcp.modules._security import is_protected_path, is_sensitive_read_path
+from sassymcp.modules.fileops import _check_write_path
 
 _STAGING_FOLDER = "_DELETE_"
 
@@ -110,14 +112,20 @@ def _snapshot_before_edit(p: Path) -> tuple[bool, str]:
 
 
 def _guard_edit(path_str: str, tool_name: str) -> tuple[bool, str, Path | None]:
-    """Sensitive-read floor + protection + snapshot gate for edit tools.
+    """Sensitive-read floor + protection + write-policy gate for edit tools.
 
     The sensitive-read floor runs first: credential/secret material is
     refused before the file is touched (no existence probe, no content
-    read, no snapshot), regardless of permission mode.
+    read, no snapshot), regardless of permission mode. The path then gets
+    the same write check as sassy_write_file (allowedDirectories, the
+    permission policy, protected roots).
 
-    Returns (ok, error_or_snapshot_path, resolved_path).
-    If ok is False, the caller must return error_or_snapshot_path.
+    No snapshot is taken here: _commit_edit() snapshots only when a change
+    is actually about to be written, so a failed match leaves no litter in
+    _DELETE_/.
+
+    Returns (ok, error, absolute_path).
+    If ok is False, the caller must return error.
     """
     # Sensitive-read floor: refuse before touching the file.
     refusal = _refuse_sensitive_read(tool_name, path_str)
@@ -134,12 +142,67 @@ def _guard_edit(path_str: str, tool_name: str) -> tuple[bool, str, Path | None]:
         _audit.log_intercept(tool_name, "protected_edit", path_str, [str(p)], [reason or ""])
         return False, f"Refused: edit of protected path blocked ({reason}). Edit SassyMCP sources outside the running MCP server (PR / local checkout), not via tool calls.", None
 
+    err = _check_write_path(path_str)
+    if err:
+        return False, f"Error: {err}", None
+    return True, "", p
+
+
+class _Doc:
+    """A file's text plus what is needed to write it back byte-faithfully."""
+
+    def __init__(self, text: str, encoding: str, crlf: bool):
+        self.text = text          # newlines normalised to \n when crlf is True
+        self.encoding = encoding  # "utf-8" or "latin-1"
+        self.crlf = crlf          # every line ending in the file is \r\n
+
+    def norm(self, s: str) -> str:
+        """Bring caller-supplied text to the document's newline convention."""
+        return s.replace("\r\n", "\n") if self.crlf else s
+
+    def encode(self, text: str) -> bytes:
+        if self.crlf:
+            text = text.replace("\n", "\r\n")
+        return text.encode(self.encoding)
+
+
+def _load_doc(p: Path) -> _Doc:
+    """Read `p` without changing a byte of what an edit leaves untouched.
+
+    Bytes are decoded strictly as UTF-8. A file that is not valid UTF-8 is
+    read as latin-1, which maps every byte to one character and back, so it
+    round-trips exactly (the old errors="replace" read turned each such byte
+    into U+FFFD and wrote that back). Line endings are never translated: a
+    file that uses CRLF throughout is matched with \n for convenience and
+    written back with CRLF; a file with mixed endings is edited verbatim.
+    """
+    raw = p.read_bytes()
+    try:
+        text, encoding = raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        text, encoding = raw.decode("latin-1"), "latin-1"
+    crlf = "\r\n" in text and "\n" not in text.replace("\r\n", "")
+    if crlf:
+        text = text.replace("\r\n", "\n")
+    return _Doc(text, encoding, crlf)
+
+
+def _commit_edit(p: Path, doc: _Doc, new_text: str, path_str: str, tool_name: str) -> str | None:
+    """Snapshot, then atomically write. Returns an error string or None."""
+    try:
+        data = doc.encode(new_text)
+    except UnicodeEncodeError as e:
+        return (f"Error: {path_str} is not UTF-8 (edited as latin-1 to keep its "
+                f"bytes intact) and the new text cannot be encoded that way: {e}")
     ok, snap = _snapshot_before_edit(p)
     if not ok:
-        return False, f"Refused: {snap}", None
-
+        return f"Refused: {snap}"
     _audit.log_intercept(tool_name, "snapshot_before_edit", path_str, [str(p)], [f"snapshot -> {snap}"])
-    return True, snap, p
+    try:
+        atomic_write_bytes(p, data)
+    except (OSError, PermissionError) as e:
+        return f"Error writing {path_str}: {e}"
+    return None
 
 
 def _find_best_match(content: str, search_text: str, threshold: float = 0.8):
@@ -206,19 +269,25 @@ def register(server):
 
         - Exact match preferred; fuzzy fallback with diff reporting
         - Fails if multiple exact matches found (provide more context)
-        - Preserves file encoding and line endings
+        - Preserves file encoding and line endings (non-UTF-8 files are
+          edited byte-faithfully; CRLF files stay CRLF)
         - Returns a preview of the change with surrounding context
         - Refuses edits on protected paths
-        - Snapshots existing content to _DELETE_/ before applying
+        - Snapshots existing content to _DELETE_/ before applying (only
+          when the edit is actually written), then writes atomically
         """
         ok, msg, p = _guard_edit(path, "sassy_edit_block")
         if not ok:
             return msg
 
         try:
-            content = p.read_text(encoding="utf-8", errors="replace")
+            doc = _load_doc(p)
         except (OSError, PermissionError) as e:
             return f"Error reading {path}: {e}"
+        content = doc.text
+        old_text, new_text = doc.norm(old_text), doc.norm(new_text)
+        if not old_text:
+            return "Error: old_text is empty"
 
         # Try exact match
         count = content.count(old_text)
@@ -226,10 +295,11 @@ def register(server):
         if count == 1:
             # Single exact match — apply the edit
             new_content = content.replace(old_text, new_text, 1)
-            try:
-                p.write_text(new_content, encoding="utf-8")
-            except (OSError, PermissionError) as e:
-                return f"Error writing {path}: {e}"
+            if new_content == content:
+                return f"No change: old_text and new_text are identical ({path} left untouched)."
+            err = _commit_edit(p, doc, new_content, path, "sassy_edit_block")
+            if err:
+                return err
 
             # Build context preview
             idx = content.index(old_text)
@@ -283,7 +353,9 @@ def register(server):
 
         Edits are applied in order. Each must have exactly one match.
         Refuses edits on protected paths and snapshots existing content
-        to _DELETE_/ before applying.
+        to _DELETE_/ before applying (only when all edits match and the
+        file is actually written). The write is atomic and keeps the file's
+        encoding and line endings.
         """
         import json as _json
 
@@ -300,14 +372,20 @@ def register(server):
             return "Error: edits must be a JSON array of {old, new} objects"
 
         try:
-            content = p.read_text(encoding="utf-8", errors="replace")
+            doc = _load_doc(p)
         except (OSError, PermissionError) as e:
             return f"Error reading {path}: {e}"
+        original = content = doc.text
 
         applied = 0
         for i, edit in enumerate(edit_list):
+            if not isinstance(edit, dict):
+                return f"Error: edit {i} is not an object with 'old' and 'new'"
             old = edit.get("old", "")
             new = edit.get("new", "")
+            if not isinstance(old, str) or not isinstance(new, str):
+                return f"Error: edit {i} — 'old' and 'new' must be strings"
+            old, new = doc.norm(old), doc.norm(new)
             if not old:
                 return f"Error: edit {i} has empty 'old' field"
             count = content.count(old)
@@ -318,9 +396,10 @@ def register(server):
             content = content.replace(old, new, 1)
             applied += 1
 
-        try:
-            p.write_text(content, encoding="utf-8")
-        except (OSError, PermissionError) as e:
-            return f"Error writing {path}: {e}"
+        if content == original:
+            return f"No change: the edits leave {path} identical (file left untouched)."
+        err = _commit_edit(p, doc, content, path, "sassy_edit_multi")
+        if err:
+            return err
 
         return f"Applied {applied} edits to {path}"

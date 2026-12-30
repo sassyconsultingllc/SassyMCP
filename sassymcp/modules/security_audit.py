@@ -9,6 +9,26 @@ import os
 
 from sassymcp import _platform
 from sassymcp.modules._security import is_sensitive_read_path
+from sassymcp.modules.clipboard import _safe_wait
+
+
+async def _run_capture(argv, timeout: float, env=None) -> tuple[bytes, bytes] | str:
+    """Run argv (no shell, no stdin) and return (stdout, stderr).
+
+    Returns a ready-to-show error STRING instead when the program is missing
+    or exceeds `timeout`; on timeout the child is killed and reaped, so it
+    cannot linger holding this tool's pipes.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, env=env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    except FileNotFoundError:
+        return f"Error: {argv[0]} not found"
+    try:
+        return await _safe_wait(proc, timeout=timeout)
+    except TimeoutError:
+        return f"Error: {argv[0]} timed out after {timeout}s (process killed)"
 
 
 def _register_hooks():
@@ -110,6 +130,53 @@ _LINUX_FW = (
 )
 
 
+def _fetch_cert(target: str, port: int, timeout: float = 10):
+    """(cert dict, verified, verify_error) for target:port. Blocking.
+
+    Pass 1 is a normal verifying handshake: its outcome is the verification
+    result. If it fails verification, pass 2 fetches the certificate with
+    verification OFF, purely so it can be DISPLAYED: nothing is sent over
+    that connection and its trust is never relied on. A verifying context
+    alone can only ever show certificates that are already fine, which is
+    the opposite of what a certificate check is for.
+    """
+    import socket
+    import ssl
+    import tempfile
+
+    try:
+        with (
+            socket.create_connection((target, port), timeout=timeout) as sock,
+            ssl.create_default_context().wrap_socket(sock, server_hostname=target) as ssock,
+        ):
+            return ssock.getpeercert(), True, None
+    except ssl.SSLCertVerificationError as e:
+        verify_error = e.verify_message or str(e)
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # inspection only, see docstring
+    with (
+        socket.create_connection((target, port), timeout=timeout) as sock,
+        ctx.wrap_socket(sock, server_hostname=target) as ssock,
+    ):
+        der = ssock.getpeercert(binary_form=True)
+    if not der:
+        return None, False, verify_error
+    # getpeercert() returns {} without verification; decode the DER instead.
+    fd, tmp = tempfile.mkstemp(suffix=".pem")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(ssl.DER_cert_to_PEM_cert(der))
+        cert = ssl._ssl._test_decode_cert(tmp)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return cert, False, verify_error
+
+
 def register(server):
     @server.tool()
     def sassy_hash_file(path: str, algorithm: str = "sha256") -> str:
@@ -126,10 +193,19 @@ def register(server):
         denied, reason = is_sensitive_read_path(path)
         if denied:
             return json.dumps({"error": "Refused: sensitive read path", "reason": reason})
+        # Regular files only: /dev/zero never reaches EOF and a FIFO blocks
+        # until something writes to it.
+        if not os.path.isfile(path):
+            if not os.path.exists(path):
+                return f"Error: {path} does not exist"
+            return f"Error: {path} is not a regular file (directory, device or FIFO)"
         h = algos[algorithm]()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(8192), b""):
-                h.update(chunk)
+        try:
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError as e:
+            return f"Error reading {path}: {e}"
         return f"{algorithm}: {h.hexdigest()}"
 
     @server.tool()
@@ -154,9 +230,10 @@ def register(server):
                    else ["ls", "-l", "-a", "-d", path]),
             feature="file permissions",
         )
-        proc = await asyncio.create_subprocess_exec(
-            *argv, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        res = await _run_capture(argv, 15, env=env)
+        if isinstance(res, str):
+            return res
+        stdout, stderr = res
         out = stdout.decode("utf-8", errors="replace").strip()
         return out or stderr.decode("utf-8", errors="replace").strip()
 
@@ -164,30 +241,31 @@ def register(server):
     async def sassy_cert_check(target: str, port: int = 443) -> str:
         """Check TLS certificate for a host."""
         import re
-        import socket
-        import ssl
-        if not re.match(r'^[A-Za-z0-9\.\-\:]+$', target):
+        # Leading alphanumeric (or ":" for an IPv6 literal): never an option.
+        if not re.match(r'^[A-Za-z0-9:][A-Za-z0-9\.\-\:]*$', target):
             return f"Error: invalid target: {target!r}"
+        if not isinstance(port, int) or not 0 < port < 65536:
+            return f"Error: invalid port: {port!r}"
         # Use synchronous ssl socket — avoids Python 3.14 asyncio
         # APPLICATION_DATA_AFTER_CLOSE_NOTIFY errors
-        ctx = ssl.create_default_context()
         try:
-            def _get_cert():
-                with (
-                    socket.create_connection((target, port), timeout=10) as sock,
-                    ctx.wrap_socket(sock, server_hostname=target) as ssock,
-                ):
-                    return ssock.getpeercert()
-            cert = await asyncio.get_event_loop().run_in_executor(None, _get_cert)
+            cert, verified, verify_error = await asyncio.get_event_loop().run_in_executor(
+                None, _fetch_cert, target, port)
         except Exception as e:
             return json.dumps({"error": str(e)})
         if not cert:
-            return json.dumps({"error": "could not retrieve certificate"})
+            return json.dumps({"error": "could not retrieve certificate",
+                               "verified": verified, "verify_error": verify_error})
         return json.dumps({
             "subject": dict(x[0] for x in cert.get("subject", ())),
             "issuer": dict(x[0] for x in cert.get("issuer", ())),
             "notBefore": cert.get("notBefore"), "notAfter": cert.get("notAfter"),
             "SAN": [e[1] for e in cert.get("subjectAltName", ())],
+            # Chain + hostname verification against the system trust store,
+            # reported separately so an expired / self-signed / mismatched
+            # certificate can still be inspected above.
+            "verified": verified,
+            "verify_error": verify_error,
         }, indent=2)
 
     @server.tool()
@@ -211,10 +289,10 @@ def register(server):
             })
         aapt = shutil.which("aapt") or shutil.which("aapt2")
         if aapt:
-            proc = await asyncio.create_subprocess_exec(
-                aapt, "dump", "badging", apk_path,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+            res = await _run_capture([aapt, "dump", "badging", apk_path], 30)
+            if isinstance(res, str):
+                return res
+            stdout, _ = res
             return stdout.decode("utf-8", errors="replace").strip()[:5000]
         with zipfile.ZipFile(apk_path) as zf:
             files = zf.namelist()
@@ -238,9 +316,10 @@ def register(server):
                    "pfctl -s info 2>&1 || ipfw list 2>&1 || echo 'no pf/ipfw found'"],
             feature="firewall status",
         )
-        proc = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        res = await _run_capture(argv, 15)
+        if isinstance(res, str):
+            return res
+        stdout, stderr = res
         out = stdout.decode("utf-8", errors="replace").strip()
         return out or stderr.decode("utf-8", errors="replace").strip()
 
@@ -255,14 +334,15 @@ def register(server):
         )
         if argv[:2] == ["ss", "-tuln"]:
             # ss marks UDP listeners UNCONN; keep both so UDP services show.
-            proc = await asyncio.create_subprocess_exec(
-                *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+            res = await _run_capture(argv, 15)
+            if isinstance(res, str):
+                return res
+            stdout, _ = res
             return stdout.decode("utf-8", errors="replace").strip()
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        res = await _run_capture(argv, 15)
+        if isinstance(res, str):
+            return res
+        stdout, _ = res
         # Windows prints state "LISTENING"; macOS/Linux print "LISTEN".
         lines = [l for l in stdout.decode("utf-8", errors="replace").splitlines()
                  if "LISTEN" in l.upper()]
@@ -310,8 +390,9 @@ def register(server):
             posix=["/bin/sh", "-c", "freebsd-version 2>/dev/null; securelevel=$(sysctl -n kern.securelevel 2>/dev/null) && echo kern.securelevel=$securelevel; command -v clamscan >/dev/null && clamscan --version || echo 'No ClamAV detected.'"],
             feature="endpoint protection status",
         )
-        proc = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+        res = await _run_capture(argv, 20)
+        if isinstance(res, str):
+            return res
+        stdout, stderr = res
         out = stdout.decode("utf-8", errors="replace").strip()
         return out or stderr.decode("utf-8", errors="replace").strip()

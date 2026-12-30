@@ -155,6 +155,20 @@ def _ps_quote(value: Any) -> str:
 _registry_built = False
 
 
+def _node_command(posix_env: str, ps_setenv: str, ps_launch: str,
+                  interpreter: Any, node_script: Any, windows: bool | None = None) -> str:
+    """Command line that starts the Hermes node in the session's own shell.
+
+    Windows sessions run PowerShell; POSIX sessions run sh/bash/zsh, where
+    the launch is `VAR='v' ... 'interpreter' 'script'` (shlex-quoted).
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        return f"{ps_setenv}; {ps_launch}"
+    return f"{posix_env} {shlex.join([str(interpreter), str(node_script)])}"
+
+
 def build_local_registry(groups: tuple[str, ...] = OFFLINE_GROUPS) -> dict[str, Any]:
     """Populate and return the in-process tool registry {name: Tool}.
 
@@ -461,6 +475,12 @@ def register(server):
         _setenv = "; ".join(f"$env:{name}={_ps_quote(value)}" for name, value in _env_vars)
         _launch = f"& {_ps_quote(hermes['interpreter'])} {_ps_quote(hermes['node_script'])}"
 
+        # The session shell differs per platform, so the command must too:
+        # PowerShell syntax ($env:X='..'; & 'py' 'script') is a syntax error
+        # in the POSIX shell the session runs everywhere else.
+        node_command = _node_command(env_line, _setenv, _launch,
+                                     hermes["interpreter"], hermes["node_script"])
+
         started: Any = None
         if start_node:
             if not hermes["node_exists"]:
@@ -474,7 +494,7 @@ def register(server):
                     started = await start_session_impl(
                         name=f"hermes-{channel}",
                         shell="powershell" if os.name == "nt" else "",
-                        command=f"{_setenv}; {_launch}",
+                        command=node_command,
                     )
                 except Exception as e:
                     started = {"error": f"session start failed: {type(e).__name__}: {e}"}

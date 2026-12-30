@@ -62,6 +62,20 @@ def _replace_with_retry(src: str, dst: Path) -> None:
             raise
 
 
+def _fsync(f) -> None:
+    """Flush `f` to stable storage before the rename.
+
+    Without this a crash shortly after os.replace() can leave the NEW name
+    pointing at an empty or partial file: the rename is journalled before
+    the data blocks are. Filesystems that cannot fsync are tolerated.
+    """
+    f.flush()
+    try:
+        os.fsync(f.fileno())
+    except OSError:
+        pass
+
+
 def atomic_write_json(path: Path, data: Any, *, indent: int = 2) -> None:
     """Write `data` as JSON to `path` atomically."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,6 +83,7 @@ def atomic_write_json(path: Path, data: Any, *, indent: int = 2) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=indent)
+            _fsync(f)
         _replace_with_retry(tmp, path)
     except Exception:
         try:
@@ -85,6 +100,43 @@ def atomic_write_text(path: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
+            _fsync(f)
+        _replace_with_retry(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write `data` to `path` atomically, for user files (not shared state).
+
+    Unlike the JSON/text helpers this keeps what an in-place write would
+    keep: a symlink is written through (the link is not replaced by a
+    regular file), an existing file keeps its permission bits, and a new
+    file gets the normal umask-derived mode instead of mkstemp's 0600.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = path.stat().st_mode & 0o7777
+    except OSError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            _fsync(f)
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
         _replace_with_retry(tmp, path)
     except Exception:
         try:

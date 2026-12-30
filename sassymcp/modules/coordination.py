@@ -109,6 +109,23 @@ def _age_seconds(iso_ts: str) -> float:
         return 10 ** 9
 
 
+def _payload_dict(payload, default: dict | None = None) -> dict:
+    """Decode a stored message payload as a JSON OBJECT.
+
+    Anyone who can post to the queue chooses the payload, and valid JSON is
+    not necessarily an object: "[]" or "5" decoded fine and then broke every
+    reader at the first .get() until 500 newer rows pushed it out of view.
+    Anything that is not an object is treated like undecodable JSON.
+    """
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        return data
+    return dict(default) if default is not None else {}
+
+
 def _split_caps(capabilities) -> list[str]:
     if isinstance(capabilities, (list, tuple)):
         return [str(c).strip() for c in capabilities if str(c).strip()]
@@ -131,10 +148,7 @@ def _recent_peers(stale_seconds: int = DEFAULT_STALE_SECONDS) -> list[dict]:
 
     peers: dict[str, dict] = {}
     for r in rows:
-        try:
-            data = json.loads(r["payload"])
-        except (json.JSONDecodeError, TypeError):
-            data = {}
+        data = _payload_dict(r["payload"])
         pid = data.get("peer_id") or r["session_id"]
         if pid in peers:
             continue  # rows are id DESC, so the first hit is the newest
@@ -181,11 +195,7 @@ def _newest_announce(peer_id: str) -> tuple[dict, float] | None:
     conn.close()
     if not row:
         return None
-    try:
-        data = json.loads(row["payload"])
-    except (json.JSONDecodeError, TypeError):
-        data = {}
-    return data, _age_seconds(row["created_at"])
+    return _payload_dict(row["payload"]), _age_seconds(row["created_at"])
 
 
 def announce_peer(peer_id: str = "", name: str = "", platform: str = "",
@@ -463,10 +473,7 @@ def board_snapshot(stale_seconds: int = DEFAULT_STALE_SECONDS, handoff_limit: in
 
     handoffs = []
     for r in handoff_rows:
-        try:
-            data = json.loads(r["payload"])
-        except (json.JSONDecodeError, TypeError):
-            data = {"raw": r["payload"][:200]}
+        data = _payload_dict(r["payload"], {"raw": str(r["payload"])[:200]})
         handoffs.append({
             "id": r["id"],
             "channel": r["channel"],

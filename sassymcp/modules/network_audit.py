@@ -7,8 +7,13 @@ import re
 import shutil
 
 from sassymcp import _platform
+from sassymcp.modules.clipboard import _safe_wait
 
-_SAFE_HOST = re.compile(r'^[A-Za-z0-9\.\-\:]+$')
+# Must START with an alphanumeric (or ":" for a bare IPv6 literal such as
+# "::1"): a leading "-" would be parsed by nslookup/nmap/traceroute as an
+# option ("-" alone drops nslookup into interactive mode, "-oNfile" makes
+# nmap write a file).
+_SAFE_HOST = re.compile(r'^[A-Za-z0-9:][A-Za-z0-9\.\-\:]*$')
 _SAFE_PORTS = re.compile(r'^[0-9,\-]+$')
 _SAFE_PROFILE = re.compile(r'^[A-Za-z0-9 _\-\.]+$')
 
@@ -98,15 +103,16 @@ async def _run_exec(*args, timeout=30):
     """Run a command via subprocess_exec (no shell interpretation)."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            *args, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    except FileNotFoundError:
+        return f"Error: {args[0]} not found"
+    try:
+        stdout, stderr = await _safe_wait(proc, timeout=timeout)
         out = stdout.decode("utf-8", errors="replace").strip()
         return out or stderr.decode("utf-8", errors="replace").strip()
     except TimeoutError:
-        proc.kill()
         return f"Timed out after {timeout}s"
-    except FileNotFoundError:
-        return f"Error: {args[0]} not found"
 
 
 def _parse_ports(spec: str) -> list[int]:
@@ -198,7 +204,7 @@ def register(server):
         target = _validate_host(target)
         ports = _validate_ports(ports)
         if shutil.which("nmap"):
-            return await _run_exec("nmap", "-p", ports, target, timeout=60)
+            return await _run_exec("nmap", "-p", ports, "--", target, timeout=60)
         return await _py_port_scan(target, ports)
 
     @server.tool()
@@ -206,8 +212,10 @@ def register(server):
         """DNS lookup: nslookup, else dig / host / getent, else Python resolver
         (minimal Fedora/Kali/Alpine images often ship without bind-utils)."""
         hostname = _validate_host(hostname)
+        # "--" where the tool's option parser honours it (nslookup and dig
+        # use their own parsers; the leading-alphanumeric rule covers them).
         for argv in (["nslookup", hostname], ["dig", "+noall", "+answer", hostname],
-                     ["host", hostname], ["getent", "ahosts", hostname]):
+                     ["host", "--", hostname], ["getent", "ahosts", "--", hostname]):
             if shutil.which(argv[0]):
                 return await _run_exec(*argv)
         try:
@@ -224,8 +232,8 @@ def register(server):
         argv = _platform.pick(
             windows=["tracert", "-d", target],
             posix=_platform.first_available(
-                ["traceroute", "-n", target], ["tracepath", "-n", target],
-                ["mtr", "-r", "-n", "-c", "1", target]),
+                ["traceroute", "-n", "--", target], ["tracepath", "-n", "--", target],
+                ["mtr", "-r", "-n", "-c", "1", "--", target]),
         )
         return await _run_exec(*argv, timeout=60)
 

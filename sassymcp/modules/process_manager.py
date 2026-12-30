@@ -15,12 +15,77 @@ from typing import Any
 
 import psutil
 
+_PY_NAME_PREFIXES = ("python", "pypy")
+
+
+def _basename(token: str) -> str:
+    """Lower-cased file name of an argv token, without .exe / -script.py."""
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", "-script.py", "-script.pyw"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name
+
+
+def _is_sassymcp_server(name: str, cmdline: list[str]) -> bool:
+    """True only for a real SassyMCP server process.
+
+    A substring test on the command line also matched an editor with the
+    repository open, a shell whose cwd argument mentions the project, or a
+    `grep sassymcp`. Recognised forms:
+      - the frozen exe / console script itself   (sassymcp, sassymcp.exe)
+      - python -m sassymcp[.submodule] ...
+      - python /path/to/bin/sassymcp ...         (pip console script)
+      - uv run [options] sassymcp ...
+    """
+    argv = [str(a) for a in (cmdline or []) if a]
+    if not argv:
+        return _basename(name or "") == "sassymcp"
+    exe = _basename(argv[0])
+    if exe == "sassymcp":
+        return True
+    if exe.startswith(_PY_NAME_PREFIXES):
+        skip = False
+        for i, tok in enumerate(argv[1:], start=1):
+            if skip:  # the value of a preceding -X / -W
+                skip = False
+                continue
+            if tok in ("-X", "-W"):
+                skip = True
+                continue
+            if tok == "-m":
+                mod = argv[i + 1] if i + 1 < len(argv) else ""
+                return mod == "sassymcp" or mod.startswith("sassymcp.")
+            if tok == "-c":
+                return False
+            if not tok.startswith("-"):
+                return _basename(tok) == "sassymcp"  # the script being run
+        return False
+    if exe == "uv" and len(argv) > 2 and argv[1] == "run":
+        return any(_basename(t) == "sassymcp" for t in argv[2:] if not t.startswith("-"))
+    return False
+
+
+def _own_lineage() -> set[int]:
+    """PIDs of this process and all of its ancestors (parent, supervisor,
+    the MCP client that launched it, ...)."""
+    pids = {os.getpid(), os.getppid()}
+    try:
+        pids.update(p.pid for p in psutil.Process().parents())
+    except psutil.Error:
+        pass
+    return pids
+
 
 def register(server):
 
     @server.tool()
     def sassy_processes(filter_str: str = "", sort_by: str = "cpu") -> dict[str, Any]:
-        """List running processes. sort_by: cpu, memory, name."""
+        """List running processes. sort_by: cpu, memory, name.
+
+        Returns {"count": <matching>, "shown": <n>, "processes": [...]} with
+        the top 50 by the sort key.
+        """
         procs = []
         for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
             try:
@@ -37,11 +102,24 @@ def register(server):
                 continue
         key = {"cpu": "cpu", "memory": "mem_mb", "name": "name"}.get(sort_by, "cpu")
         procs.sort(key=lambda x: x[key], reverse=(key != "name"))
-        return procs[:50]
+        # A dict, as annotated: a bare list fails FastMCP output validation.
+        return {"count": len(procs), "shown": min(len(procs), 50), "processes": procs[:50]}
 
     @server.tool()
     def sassy_kill_process(pid: int, force: bool = False) -> str:
-        """Kill a process by PID."""
+        """Kill a process by PID.
+
+        Refuses PID 0/1 (and negative values, which signal whole process
+        groups), this server itself, and its ancestors (parent / supervisor
+        / the MCP client that launched it).
+        """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            return f"Refused: PID {pid} is not a killable process (PID must be > 1)"
+        if pid == os.getpid():
+            return "Refused: that is this SassyMCP server's own PID"
+        if pid in _own_lineage():
+            return (f"Refused: PID {pid} is an ancestor of this server (its parent, "
+                    "supervisor or the MCP client that launched it)")
         try:
             p = psutil.Process(pid)
             name = p.name()
@@ -65,12 +143,14 @@ def register(server):
         args = ["adb"] + (["-s", device] if device else []) + ["shell", "ps -A -o PID,NAME,%CPU,RSS"]
         try:
             proc = await asyncio.create_subprocess_exec(
-                *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                *args, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
             return stdout.decode("utf-8", errors="replace").strip()
         except TimeoutError:
             try:
                 proc.kill()
+                await proc.wait()
             except Exception:
                 pass
             return "Timed out after 15s"
@@ -102,35 +182,32 @@ def register(server):
 
     @server.tool()
     async def sassy_kill_all_sassymcp(force: bool = False) -> dict[str, Any]:
-        """One-click nuclear option: kill every SassyMCP, uv, and MCP-client-spawned Python process.
+        """One-click nuclear option: kill every OTHER SassyMCP server process.
 
         Fixes the "another program is currently using this process" lock that
         any MCP client (Claude Desktop, Cursor, Windsurf, Cline, Grok) can
         leave behind when its prior connection didn't shut down cleanly.
 
-        force=True = more aggressive (kills any python.exe / uv.exe that might be related).
+        Only real server processes match: the sassymcp executable / console
+        script, `python -m sassymcp...`, and `uv run sassymcp`. A process that
+        merely mentions "sassymcp" in its arguments (an editor with the repo
+        open, a grep) is never touched, and neither is this server or any of
+        its ancestors (parent, supervisor, the launching MCP client).
+
+        force=True sends kill() instead of a graceful terminate().
         """
-        current_pid = os.getpid()
-        patterns = ["sassymcp", "uv run sassymcp", "-m sassymcp", "sassymcp.exe"]
-        if force:
-            # Even in force mode, require "sassymcp" or "mcp" in the cmdline
-            # Never kill arbitrary python.exe processes
-            patterns.extend(["uv.exe"])
+        protected = _own_lineage()
 
         killed = []
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
                 info = proc.info
-                if info["pid"] == current_pid:
-                    continue  # Never kill ourselves
+                if info["pid"] in protected or info["pid"] <= 1:
+                    continue  # Never kill ourselves or what keeps us running
 
-                cmdline = " ".join(info.get("cmdline") or []).lower()
-                name = (info.get("name") or "").lower()
-
-                matched = any(p.lower() in name or p.lower() in cmdline for p in patterns)
-                # In force mode with uv.exe, still require sassymcp in cmdline
-                if matched and force and name == "uv.exe" and "sassymcp" not in cmdline:
-                    matched = False
+                argv = info.get("cmdline") or []
+                cmdline = " ".join(argv).lower()
+                matched = _is_sassymcp_server(info.get("name") or "", argv)
                 if matched:
                     try:
                         proc.kill() if force else proc.terminate()
@@ -150,7 +227,7 @@ def register(server):
             "status": "killed",
             "count": len(killed),
             "processes": killed,
-            "note": "All SassyMCP-related processes terminated. You can now safely restart Grok Desktop / SassyMCP."
+            "note": "Other SassyMCP server processes terminated (this server and its ancestors were left running). You can now safely restart the MCP client / SassyMCP."
         }
 
 
