@@ -3,7 +3,7 @@
 """Regression tests for the curated tool-description + MCP annotation metadata.
 
 Every registered tool must carry the generated metadata in
-sassymcp/tool_descriptions.py and sassymcp/tool_annotations.py (297/297 as
+sassymcp/tool_descriptions.py and sassymcp/tool_annotations.py (310/310 as
 of v1.16.0). These tests are the tripwire: adding a tool without adding its
 curated description and all four MCP annotation booleans fails the suite.
 
@@ -92,9 +92,9 @@ _TOOLS = _SERVER._tool_manager._tools
 
 
 def test_registered_tool_count():
-    # 297 tools (278 + 15 browser + 1 desktop status + 3 desktop input). If this
+    # 310 tools (278 + 15 browser + 1 desktop status + 3 desktop input + 13 Sassy Browser). If this
     # moves, the curated metadata modules must move with it.
-    assert len(_TOOLS) == 297, f"expected 297 tools, got {len(_TOOLS)}"
+    assert len(_TOOLS) == 310, f"expected 310 tools, got {len(_TOOLS)}"
 
 
 def test_metadata_modules_have_full_coverage():
@@ -175,7 +175,7 @@ def test_every_tool_maps_to_a_tool_group():
     total = sum(
         1 for g in _TOOL_TO_GROUP.values() if g in TOOL_GROUPS
     )
-    assert total == len(_TOOLS) == 297
+    assert total == len(_TOOLS) == 310
 
 
 if __name__ == "__main__":

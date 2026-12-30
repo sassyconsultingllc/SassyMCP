@@ -262,8 +262,9 @@ TOOL_GROUPS = {
         "calls_per_minute": 60,
     },
     "browser": {
-        "modules": ["browser"],
-        "description": "Drive a separate browser directly, without the mouse, keyboard or screen",
+        "modules": ["browser", "sbrowser"],
+        "description": "Drive a separate browser directly, without the mouse, keyboard or screen; "
+                       "or the user's running Sassy Browser",
         "always_load": False,
         "network": "mixed",
         "max_concurrent": 5,

@@ -102,6 +102,15 @@ _DEFAULTS = {
     # browser.maxDownloads / maxDownloadMB: per-session download limits.
     "browser.maxDownloads": 20,
     "browser.maxDownloadMB": 1024,
+    # ── Sassy Browser link (sassymcp.modules.sbrowser) ────────────────
+    # sbrowser.host / sbrowser.port: where the running Sassy Browser listens.
+    "sbrowser.host": "127.0.0.1",
+    "sbrowser.port": 9998,
+    # sbrowser.tokenFile: the browser's mcp_token.txt. Empty = detect.
+    "sbrowser.tokenFile": "",
+    # sbrowser.allowRemote: connect to an address that is not this computer.
+    # The token then crosses the network unencrypted.
+    "sbrowser.allowRemote": False,
 }
 
 _config: dict = {}
@@ -263,7 +272,12 @@ def _panel_operator_reply(cp, port) -> dict:
 # sassy_permission asks for confirm='YES' before the same change; a plain
 # sassy_set_config call used to make it with no confirmation at all.
 _SESSION_LOCKED_PREFIXES = ("permission.", "interceptor.", "http.", "panel.", "auth.")
-_SESSION_LOCKED_KEYS = frozenset({"browser.allowPrivate"})
+# The sbrowser.* keys say where the Sassy Browser token is read from and sent
+# to: pointed elsewhere, the token goes to whoever listens there.
+_SESSION_LOCKED_KEYS = frozenset({
+    "browser.allowPrivate",
+    "sbrowser.host", "sbrowser.port", "sbrowser.tokenFile", "sbrowser.allowRemote",
+})
 
 
 def _set_config_refusal(key: str, value) -> str | None:
@@ -341,7 +355,7 @@ def register(server):
 
         Keys that decide what this session is allowed to do
         (permission.*, interceptor.*, http.*, panel.*, auth.*,
-        browser.allowPrivate) are refused here: change them in the
+        browser.allowPrivate, sbrowser.*) are refused here: change them in the
         Control Panel, with sassy_permission, or in config.json.
         """
         try:

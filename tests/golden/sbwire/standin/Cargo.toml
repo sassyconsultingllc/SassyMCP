@@ -1,0 +1,18 @@
+# A stand-in for Sassy Browser's native MCP listener, for testing the Python
+# WebSocket client against the same Rust WebSocket library and the browser's
+# own protocol types. See ../README.md.
+[package]
+name = "sbwire-standin"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Same requirements as the browser's Cargo.toml.
+bincode = "1.3"
+serde = { version = "1.0", features = ["derive"] }
+tokio-tungstenite = "0.24"
+futures = "0.3"
+tokio = { version = "1.0", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }

@@ -68,6 +68,8 @@ a = Analysis(
         'sassymcp._linuxwm',
         'sassymcp._cdp',
         'sassymcp.modules.browser',
+        'sassymcp._sbwire',            # Sassy Browser link (stdlib WebSocket + bincode)
+        'sassymcp.modules.sbrowser',
         'sassymcp.modules.desktop_session',
         # Core
         'sassymcp.modules.fileops',

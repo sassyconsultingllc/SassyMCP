@@ -27,6 +27,17 @@ facing surfaces.
   `sassy_browser_scroll`, `sassy_browser_hover`, `sassy_browser_wait` and
   `sassy_browser_downloads`. Click and press can answer a page's prompt.
 - Desktop input: `sassy_mouse_move`, `sassy_scroll` and `sassy_drag`.
+- **Sassy Browser link:** thirteen `sassy_sbrowser_*` tools drive the Sassy
+  Browser the user already has open, with its tabs and signed-in session, over
+  the browser's own MCP socket on `127.0.0.1:9998`: open, snapshot, text,
+  find, click, type, press, scroll, screenshot, tabs, info, foreman_status
+  and stop. Standard library only (`sassymcp/_sbwire.py`: a WebSocket client
+  and a bincode codec checked against bytes from the browser's Rust encoder).
+  The browser's token is read from its own file and never returned or logged.
+  Privileged browser commands (script, local files, cookies, vault, history,
+  extensions) are not exposed. New settings `sbrowser.host`, `sbrowser.port`,
+  `sbrowser.tokenFile` and `sbrowser.allowRemote` cannot be changed through
+  `sassy_set_config`. Tested against a simulated browser and a Rust stand-in, not yet a live one.
 
 ### Security
 

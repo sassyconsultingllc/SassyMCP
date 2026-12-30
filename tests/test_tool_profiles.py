@@ -116,13 +116,13 @@ def test_module_registers_no_mcp_tools():
 
 
 def test_metadata_coverage_unchanged():
-    assert len(td.TOOL_DESCRIPTIONS) == 297
-    assert len(ta.TOOL_ANNOTATIONS) == 297
+    assert len(td.TOOL_DESCRIPTIONS) == 310
+    assert len(ta.TOOL_ANNOTATIONS) == 310
 
 
 def test_readonly_membership_matches_annotations():
     ros = tp._read_only_tools()
-    assert len(ros) == 161  # pinned to the curated 1.16.0 count (post spec-gap review)
+    assert len(ros) == 165  # pinned to the curated 1.16.0 count (post spec-gap review)
     assert all(ta.TOOL_ANNOTATIONS[n].get("readOnlyHint") for n in ros)
     # destructive / mutating tools must not be in the safe set
     assert "sassy_shell" not in ros

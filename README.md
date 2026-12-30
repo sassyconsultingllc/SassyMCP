@@ -7,7 +7,7 @@
 
 **One MCP server to replace them all.**
 
-**297 tools | 41 modules | 19 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
+**310 tools | 42 modules | 19 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
 
 *Last updated: 2026-11-08 — v1.18.0 | Apache-2.0, every tool included*
 
@@ -53,7 +53,7 @@ SassyMCP replaces **75+ individual MCP servers** — including [Desktop Commande
 
 ## Licensing
 
-**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 297 tools; there is no free/pro split and nothing is gated.
+**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 310 tools; there is no free/pro split and nothing is gated.
 
 Apache-2.0 also gives you an explicit patent grant from the contributors, and asks that redistributions keep the [LICENSE](LICENSE) and [NOTICE](NOTICE) files. Plain-English details are in [LICENSING.md](LICENSING.md).
 
@@ -125,7 +125,8 @@ The supervisor owns the runtime tree and makes it self-healing and **orphan-proo
 | **Vision** | 8 | v020 | Screen capture, OCR, dynamic glance/watch/diff |
 | **AppLauncher** | 6 | v020 | Launch apps, focus/close/resize/snap windows |
 | **WebInspector** | 5 | v020 | Security headers, URL screenshots, tech stack detection |
-| **Browser** | 10 | browser | Drive a separate browser directly: read pages, click, type, upload, tabs |
+| **Browser** | 15 | browser | Drive a separate browser directly: read pages, click, type, upload, tabs |
+| **SassyBrowser** | 13 | browser | Drive the Sassy Browser you have open, with your signed-in session |
 | **Crosslink** | 7 | v020 | Cross-session messaging via HTTP API + SQLite |
 | **Coordination** | 4 | v020 | Multi-agent coordination board and peer delegation |
 | **Linux** | 1 | linux | Remote SSH execution via plink/OpenSSH |
@@ -133,7 +134,7 @@ The supervisor owns the runtime tree and makes it self-healing and **orphan-proo
 | **Prompts** | 0 | prompts | MCP slash-menu shortcuts (no tools — prompts only) |
 | **SelfMod** | 0 | — | Retired stub — self-modification removed (no tools) |
 
-*Counts generated from the registered tool set (297 tools across 41 modules, 19 groups; the `prompts` group exposes MCP prompts rather than tools).*
+*Counts generated from the registered tool set (310 tools across 42 modules, 19 groups; the `prompts` group exposes MCP prompts rather than tools).*
 
 *Full per-tool reference (generated): [docs/TOOLS.md](docs/TOOLS.md).*
 
@@ -294,6 +295,52 @@ reaches only the accounts you sign in to there. `sassy_browser_signin` opens a
 normal window for you to do that by hand. Enable the group with
 `SASSYMCP_GROUPS=...,browser` or `SASSYMCP_LOAD_ALL=1`.
 
+### Sassy Browser
+
+The `sassy_sbrowser_*` tools are the opposite choice: they drive the
+Sassy Browser you already have open, the
+window you are looking at, with the accounts you are signed in to there. Use
+them when the work needs your session or you want to watch it happen. Use
+`sassy_browser_*` when it should stay out of your way and out of your accounts.
+
+They talk to the browser's own MCP socket on this computer
+(`127.0.0.1:9998`), read pages as text and controls, click, type, press keys,
+scroll, take screenshots of the page, and list, open, close and switch tabs.
+They are in the same `browser` tool group.
+
+One-time setup:
+
+1. Start Sassy Browser and finish its first-run setup.
+2. In its MCP Control Center, leave "Let MCP clients connect to this browser" on.
+3. Nothing to copy: SassyMCP reads the browser's token file itself
+   (`mcp_token.txt` in the browser's config folder: `~/.config/SassyBrowser`
+   on Linux, `~/Library/Application Support/SassyBrowser` on macOS,
+   `%APPDATA%\SassyBrowser` on Windows). Both programs must run as the same
+   user. The token is never shown to the model or written to a log.
+
+`sassy_sbrowser_info` checks the link and says what to do when it fails.
+
+What is not exposed, and why: running script in a page, opening local files,
+cookies, the password vault, history search, extension changes and Foreman
+changes. The browser guards the first six with a switch that only you can
+turn on and that turns itself off at every restart, and a tool that works
+only some of the time is worse than none. Reading the Foreman's status is
+exposed; changing settings through it is not.
+
+Limits to know about:
+
+- Every tool acts on the tab in front. Only `sassy_sbrowser_tabs
+  action=activate` brings another tab forward, and you will see it happen.
+- `sassy_sbrowser_open` refuses private and non-web addresses unless
+  `browser.allowPrivate` is set, but only that first address is checked. What
+  the page then loads is up to Sassy Browser's own protections.
+- The connection is refused unless the address is this computer. The token is
+  sent unencrypted, which is safe on the loopback interface and nowhere else.
+- The byte format is checked against the browser's own Rust encoder, and the
+  connection against a stand-in built on the browser's WebSocket library (see
+  `tests/golden/sbwire/`). The tools have not yet been run against a live
+  Sassy Browser window.
+
 **A separate desktop** (Linux). GUI tools, and every app and command SassyMCP
 starts, get a virtual screen with its own pointer, keyboard and clipboard.
 
@@ -323,6 +370,14 @@ Firefox, needs a second profile there while it is open on your own desktop.
 | `browser.profile` | `default` | Profile name; two processes cannot share one |
 | `browser.allowPrivate` | `false` | Allow localhost and LAN pages |
 | `browser.idleMinutes` | `15` | Close when unused; `0` never |
+| `sbrowser.host` | `127.0.0.1` | Where Sassy Browser listens |
+| `sbrowser.port` | `9998` | Its MCP port |
+| `sbrowser.tokenFile` | detect | Path of the browser's `mcp_token.txt` |
+| `sbrowser.allowRemote` | `false` | Allow an address that is not this computer; the token then crosses the network unencrypted |
+
+The four `sbrowser.*` settings cannot be changed with `sassy_set_config`: a
+session that could repoint them could send the token to another listener.
+Change them in `config.json`.
 
 ## Tool profiles
 
