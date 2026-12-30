@@ -121,6 +121,15 @@ _REFRESH_LIFETIME = 30 * 86400  # refresh tokens: 30 days
 _CONSENT_TTL = 600  # pending consent requests: 10 minutes
 _CONSENT_COOKIE = "sassy_oauth_consent"
 _MAX_REDIRECT_URIS = 10
+# /register and /authorize are reachable without credentials, so what they
+# store is bounded. Clients: at most _MAX_CLIENTS; one that never finished
+# a sign-in (no refresh token, nothing pending) expires after
+# _UNUSED_CLIENT_TTL and is the first evicted at the cap. Pending consent
+# requests: at most _MAX_PENDING, oldest dropped (they also expire after
+# _CONSENT_TTL).
+_MAX_CLIENTS = 100
+_UNUSED_CLIENT_TTL = 86400
+_MAX_PENDING = 64
 
 # One-time approval codes: 8 symbols from a 30-letter alphabet without
 # look-alikes (no 0/O, 1/I/L, U) = ~39 bits. Combined with the per-request
@@ -129,6 +138,13 @@ _MAX_REDIRECT_URIS = 10
 _APPROVAL_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"
 _APPROVAL_CODE_LEN = 8
 _MAX_APPROVAL_ATTEMPTS = 5
+
+
+def _cookie_secure(provider, request) -> bool:
+    """Mark the consent cookie Secure whenever the flow runs over TLS:
+    served directly over https, or behind a TLS-terminating proxy (the
+    issuer is https)."""
+    return request.url.scheme == "https" or str(provider._issuer).startswith("https://")
 
 
 def _new_approval_code() -> str:
@@ -279,6 +295,7 @@ class SassyOAuthProvider(
             )
         for uri in uris:
             _validate_redirect_uri(str(uri))
+        self._make_room_for_client()
         self._store._data["clients"][client_info.client_id] = client_info.model_dump(
             mode="json"
         )
@@ -287,6 +304,34 @@ class SassyOAuthProvider(
             f"Registered OAuth client {client_info.client_id} "
             f"({client_info.client_name or 'unnamed'})"
         )
+
+    def _make_room_for_client(self) -> None:
+        """Expire unused clients; at the cap, evict the oldest unused one."""
+        clients = self._store._data["clients"]
+        self._purge_expired()
+        in_use = {r.get("client_id") for r in self._store._data["refresh_tokens"].values()}
+        in_use |= {p["client_id"] for p in self._pending.values()}
+        in_use |= {c.client_id for c in self._codes.values()}
+
+        def issued(cid: str) -> float:
+            try:
+                return float(clients[cid].get("client_id_issued_at") or 0)
+            except (TypeError, ValueError, AttributeError):
+                return 0.0
+
+        unused = sorted((cid for cid in clients if cid not in in_use), key=issued)
+        cutoff = time.time() - _UNUSED_CLIENT_TTL
+        for cid in unused:
+            if issued(cid) < cutoff:
+                del clients[cid]
+        unused = [cid for cid in unused if cid in clients]
+        while len(clients) >= _MAX_CLIENTS and unused:
+            del clients[unused.pop(0)]
+        if len(clients) >= _MAX_CLIENTS:
+            raise RegistrationError(
+                "invalid_client_metadata",
+                f"Too many registered clients (max {_MAX_CLIENTS})",
+            )
 
     # -- OAuthAuthorizationServerProvider: authorization --------------
     async def authorize(
@@ -319,6 +364,11 @@ class SassyOAuthProvider(
             "created_at": time.time(),
         }
         self._purge_expired()
+        while len(self._pending) > _MAX_PENDING:
+            oldest = next(iter(self._pending))
+            if oldest == request_id:
+                break
+            del self._pending[oldest]
         # Out-of-band channel to the operator: the code goes to the server
         # console/log only, never into any HTTP response. !r keeps an
         # attacker-chosen client_name/redirect from forging log lines.
@@ -573,6 +623,7 @@ def create_consent_routes(provider: SassyOAuthProvider) -> list[Route]:
             pending["csrf_secret"],
             max_age=_CONSENT_TTL,
             httponly=True,
+            secure=_cookie_secure(provider, request),
             samesite="lax",
             path="/",
         )
@@ -614,6 +665,7 @@ def create_consent_routes(provider: SassyOAuthProvider) -> list[Route]:
                 pending["csrf_secret"],
                 max_age=_CONSENT_TTL,
                 httponly=True,
+                secure=_cookie_secure(provider, request),
                 samesite="lax",
                 path="/",
             )

@@ -86,6 +86,10 @@ _DEFAULTS = {
     "desktop.size": "1600x900",
     # desktop.wm: "auto", "none", or a window manager name.
     "desktop.wm": "auto",
+    # desktop.shareProfile: False gives apps on the separate desktop their
+    #   own settings, cache and runtime folders, so a single-instance app
+    #   cannot hand its window to the copy on the user's real screen.
+    "desktop.shareProfile": False,
     # ── Browser tools (sassymcp.modules.browser) ──────────────────────
     # browser.path: Chrome/Chromium/Edge/Brave executable. Empty = detect.
     "browser.path": "",
@@ -95,6 +99,9 @@ _DEFAULTS = {
     "browser.allowPrivate": False,
     # browser.idleMinutes: close an unused browser after this long. 0 = never.
     "browser.idleMinutes": 15,
+    # browser.maxDownloads / maxDownloadMB: per-session download limits.
+    "browser.maxDownloads": 20,
+    "browser.maxDownloadMB": 1024,
 }
 
 _config: dict = {}
@@ -224,6 +231,77 @@ def _get_tool_usage_stats() -> dict:
         return {"note": "audit module not loaded"}
 
 
+def _panel_operator_reply(cp, port) -> dict:
+    """Print the tokenized panel URL for the operator; return it tokenless.
+
+    The token goes to the server's console (stderr) only, never into the
+    tool result, the log file or the audit trail.
+    """
+    # panel_info reports the actual bound port when running, else `port`.
+    info = cp.panel_info(port=port)
+    printed = True
+    try:
+        stream = sys.__stderr__ or sys.stderr
+        print(f"SassyMCP Control Panel: {info['url']}", file=stream, flush=True)
+    except Exception:
+        printed = False
+    return {
+        "url": cp.panel_base_url(port=info["port"]),
+        "port": info["port"],
+        "token": "(not shown to MCP sessions)",
+        "note": (
+            ("The tokenized URL was printed on the server console (stderr). "
+             if printed else "The server console could not be written to. ")
+            + f"The token is also stored owner-only in {CONFIG_DIR / 'control_panel.token'}."
+        ),
+    }
+
+
+# Keys an MCP session must not set for itself: each one widens what that
+# same session may do (turn the interceptor off, bind the server to the
+# network, open the control panel, reach the LAN from the browser).
+# sassy_permission asks for confirm='YES' before the same change; a plain
+# sassy_set_config call used to make it with no confirmation at all.
+_SESSION_LOCKED_PREFIXES = ("permission.", "interceptor.", "http.", "panel.", "auth.")
+_SESSION_LOCKED_KEYS = frozenset({"browser.allowPrivate"})
+
+
+def _set_config_refusal(key: str, value) -> str | None:
+    """Why sassy_set_config may not write `value` to `key`, else None."""
+    if key.startswith(_SESSION_LOCKED_PREFIXES) or key in _SESSION_LOCKED_KEYS:
+        return (
+            f"'{key}' controls what this MCP session is allowed to do and "
+            "cannot be changed through sassy_set_config. Change it in the "
+            "Control Panel (sassy_panel), with sassy_permission where it "
+            f"applies, with the sassymcp CLI, or by editing {CONFIG_FILE}."
+        )
+    default = _DEFAULTS[key]
+    if isinstance(default, bool):
+        ok = isinstance(value, bool)
+    elif isinstance(default, int):
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif isinstance(default, list):
+        ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+    else:
+        ok = isinstance(value, type(default))
+    if not ok:
+        return (
+            f"'{key}' takes a {type(default).__name__}"
+            f"{' of strings' if isinstance(default, list) else ''}, "
+            f"got {type(value).__name__}"
+        )
+    if key == "blockedCommands":
+        current = _config.get(key) or []
+        missing = [c for c in current if c not in value]
+        if missing:
+            return (
+                "blockedCommands can only grow through this tool; the new "
+                f"value drops {missing}. Remove entries in the Control Panel "
+                f"or by editing {CONFIG_FILE}."
+            )
+    return None
+
+
 def register(server):
 
     @server.tool()
@@ -256,8 +334,15 @@ def register(server):
         """Set a runtime config value.
 
         Supported keys: defaultShell, fileReadLineLimit,
-        fileWriteLineLimit, allowedDirectories, blockedCommands.
+        fileWriteLineLimit, allowedDirectories, blockedCommands (entries
+        can be added, never removed), and the desktop.* / browser.* keys
+        other than browser.allowPrivate.
         value: JSON-encoded value (e.g. '"powershell"', '1000', '[]')
+
+        Keys that decide what this session is allowed to do
+        (permission.*, interceptor.*, http.*, panel.*, auth.*,
+        browser.allowPrivate) are refused here: change them in the
+        Control Panel, with sassy_permission, or in config.json.
         """
         try:
             parsed = json.loads(value)
@@ -265,6 +350,9 @@ def register(server):
             parsed = value
         if key not in _DEFAULTS:
             return f"Unknown config key: {key}. Valid: {list(_DEFAULTS.keys())}"
+        refusal = _set_config_refusal(key, parsed)
+        if refusal:
+            return f"Refused: {refusal}"
         old = _config.get(key)
         set_val(key, parsed)
         return json.dumps({"key": key, "old": old, "new": parsed})
@@ -399,22 +487,22 @@ def register(server):
         """Control the SassyMCP Control Panel — the loopback web UI for the
         permission engine, settings, event log, and classifiers.
 
-        The bearer token is revealed ONLY by the explicit `url` or `rotate`
-        actions. `status` and `start` deliberately return a tokenless URL so
-        the token is not handed to every caller that checks panel health.
+        The bearer token is NEVER returned to the MCP session: with it a
+        session could open the panel API and widen its own permissions.
+        `url` and `rotate` print the tokenized link on the server's own
+        console (stderr) for the operator; every action returns a tokenless
+        URL.
 
         action:
-          status (default) — running state + tokenless URL (never the token)
-          start            — launch the panel and enable it at future startups;
-                             returns a tokenless URL; call action="url" for the
-                             tokenized link to open in a browser
+          status (default) — running state + tokenless URL
+          start            — launch the panel and enable it at future startups
           stop             — shut the panel down and disable auto-start
-          url              — print the tokenized URL (reveals the bearer token;
-                             does not start the panel)
+          url              — print the tokenized URL on the server console
+                             (does not start the panel)
           rotate           — regenerate the panel bearer token, persist it to
-                             the token file, audit-log the rotation, and return
-                             the NEW token (the old token stops working
-                             immediately, no restart needed)
+                             the token file, audit-log the rotation, and print
+                             the new tokenized URL on the server console (the
+                             old token stops working immediately)
 
         The panel binds 127.0.0.1 only and requires the per-install token
         (stored owner-only in ~/.sassymcp/control_panel.token). Send the token
@@ -435,18 +523,17 @@ def register(server):
             if info.get("error"):
                 out["error"] = info["error"]
             else:
-                # tokenless on purpose — the caller must explicitly ask for it
-                out["hint"] = 'call sassy_panel(action="url") for the tokenized URL'
+                out["hint"] = ('call sassy_panel(action="url") to print the '
+                               'tokenized URL on the server console')
             return out
         if action == "stop":
             cp.stop_panel()
             set_val("panel.enabled", False)
             return {"running": cp.is_running(), "note": "auto-start disabled"}
         if action == "url":
-            # panel_info reports the actual bound port when running, else `port`.
-            return cp.panel_info(port=port)
+            return _panel_operator_reply(cp, port)
         if action == "rotate":
-            new_token = cp.rotate_panel_token()
+            cp.rotate_panel_token()
             # the MCP audit wrapper logs the tool call itself; this extra event
             # mirrors the panel-mutation audit entries for settings/rules
             try:
@@ -456,7 +543,7 @@ def register(server):
                               0)
             except Exception:
                 pass
-            return {"rotated": True, **cp.panel_info(port=port)}
+            return {"rotated": True, **_panel_operator_reply(cp, port)}
         # status — tokenless by design (audit C F2); unknown actions also land
         # here, matching the historical fall-through behavior
         return {"running": cp.is_running(),

@@ -35,6 +35,8 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -54,6 +56,9 @@ _MAX_TIMEOUT = 300
 # because subprocess.communicate() blocking past the wall causes the JSON-RPC
 # response to land on a dead connection and wedges all subsequent tool calls.
 _MCP_SAFE_TIMEOUT = 120
+# Combined stdout+stderr returned by one sassy_shell call. Past this the
+# head and the tail of each stream are kept and the middle is dropped.
+_MAX_OUTPUT_BYTES = 1_000_000
 _STAGING_FOLDER = "_DELETE_"
 
 
@@ -397,25 +402,124 @@ async def _run_subprocess(shell: str, command: str, timeout_seconds: int) -> str
             command = command + " 2>&1"
     cmd = _SHELL_MAP[shell] + [command]
     proc = None
+    out_buf = _CappedOutput(_MAX_OUTPUT_BYTES // 2)
+    err_buf = _CappedOutput(_MAX_OUTPUT_BYTES // 2)
     try:
+        # Own session / process group, so a timeout or a cancelled call
+        # takes the whole tree down, not just the shell. stdin is the null
+        # device: a child must never read the server's own stdin.
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        output = stdout.decode("utf-8", errors="replace").strip()
-        errors = stderr.decode("utf-8", errors="replace").strip()
+            *cmd, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            **process_group_kwargs())
+        await asyncio.wait_for(
+            asyncio.gather(
+                _drain(proc.stdout, out_buf), _drain(proc.stderr, err_buf), proc.wait(),
+            ),
+            timeout=timeout_seconds,
+        )
+        output = out_buf.text().strip()
+        errors = err_buf.text().strip()
         parts = [f"[exit: {proc.returncode}]"]
         if output: parts.append(output)
         if errors: parts.append(f"STDERR: {errors}")
         return "\n".join(parts)
     except TimeoutError:
-        if proc is not None:
+        return f"Timed out after {timeout_seconds}s"
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        return f"Error: {e}"
+    finally:
+        # Runs on timeout, on cancellation (client disconnect) and on any
+        # error: kill the group and reap, so nothing is left running or
+        # as a zombie.
+        if proc is not None and proc.returncode is None:
+            await kill_and_reap(proc)
+
+
+class _CappedOutput:
+    """Collects a stream, keeping the first and last half of `limit` bytes."""
+
+    def __init__(self, limit: int):
+        self._half = max(limit // 2, 1)
+        self._head = bytearray()
+        self._tail = bytearray()
+        self.dropped = 0
+
+    def add(self, chunk: bytes) -> None:
+        room = self._half - len(self._head)
+        if room > 0:
+            self._head += chunk[:room]
+            chunk = chunk[room:]
+        if not chunk:
+            return
+        self._tail += chunk
+        extra = len(self._tail) - self._half
+        if extra > 0:
+            del self._tail[:extra]
+            self.dropped += extra
+
+    def text(self) -> str:
+        head = self._head.decode("utf-8", errors="replace")
+        tail = self._tail.decode("utf-8", errors="replace")
+        if not self.dropped:
+            return head + tail
+        return (
+            f"{head}\n[... {self.dropped} bytes of output dropped "
+            f"(limit {_MAX_OUTPUT_BYTES} bytes per call) ...]\n{tail}"
+        )
+
+
+async def _drain(stream, buf: "_CappedOutput") -> None:
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            return
+        buf.add(chunk)
+
+
+def process_group_kwargs() -> dict:
+    """Spawn arguments that put a child in its own session / process group."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def signal_process_group(proc, force: bool = True) -> None:
+    """Signal a child started with process_group_kwargs() and its descendants."""
+    if os.name == "nt":
+        try:
+            # /T walks the tree; a plain kill leaves grandchildren running.
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10, check=False,
+            )
+        except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
-        return f"Timed out after {timeout_seconds}s"
-    except Exception as e:
-        return f"Error: {e}"
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill() if force else proc.terminate()
+        except Exception:
+            pass
+
+
+async def kill_and_reap(proc, wait_seconds: float = 5.0) -> None:
+    """Kill a child's whole process group and wait for the child."""
+    signal_process_group(proc, force=True)
+    try:
+        await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=wait_seconds))
+    except (TimeoutError, asyncio.CancelledError, ProcessLookupError):
+        pass
 
 
 def _confirm_response(
@@ -435,7 +539,7 @@ def _confirm_response(
     )
     _audit.log_pattern_event(
         "pattern_confirm_issued", source, pattern, command,
-        {"tier": tier, "token": token, "phrase_required": bool(phrase)},
+        {"tier": tier, "phrase_required": bool(phrase)},
     )
     payload = {
         "status": "confirmation_required",
@@ -477,12 +581,14 @@ def register(server):
         sassy_session_start directly with a memorable name.
 
         allow_pattern: opt-in escape hatch for power users. When set to a
-        specific pattern label (e.g. 'truncate-by-redirect') OR to '*',
-        a regex-pattern match with that label is allowed to execute
+        specific pattern label (e.g. 'truncate-by-redirect'), a
+        regex-pattern match with that label is allowed to execute
         instead of being blocked. The bypass is recorded as a
         'pattern_bypass' audit entry. Keyword matches (rm/del/remove-item)
         are NEVER affected by this flag — only regex patterns can be
-        opted out, and only one pattern at a time.
+        opted out, and only one pattern at a time. '*' is refused.
+
+        Output over about 1 MB is cut to its head and tail.
 
         Tiered destructive-action handling: when
         `interceptor.destructiveAction = "confirm"` (config), MEDIUM- and
@@ -592,6 +698,21 @@ def register(server):
             # in one call, which defeated the gate it was meant to provide
             # an escape hatch around — removed. Callers must name the
             # exact label they want to override.
+            # A delete KEYWORD (rm/del/Remove-Item..., bare or inside a
+            # wrapper or pipeline) is never bypassable: naming it in
+            # allow_pattern used to skip the interceptor entirely.
+            is_delete_keyword = kw_root in _DELETE_KEYWORDS
+            if is_delete_keyword and allow_pattern:
+                _audit.log_pattern_event(
+                    "pattern_keyword_bypass_refused", "sassy_shell", keyword, command,
+                    {"requested": allow_pattern},
+                )
+                return (
+                    f"Command blocked (safety): delete keyword '{kw_root}' cannot be "
+                    "overridden with allow_pattern. No files were moved.\n"
+                    "Use sassy_safe_delete(path) to stage the deletion, or run a "
+                    "bare leading delete (e.g. 'rm path') so its targets are staged."
+                )
             if allow_pattern and allow_pattern == keyword:
                 _audit.log_pattern_event(
                     "pattern_bypass", "sassy_shell", keyword, command,
@@ -632,6 +753,19 @@ def register(server):
                         "pattern_block", "sassy_shell", keyword, command,
                         {"tier": tier},
                     )
+                    if is_delete_keyword:
+                        return (
+                            f"Command blocked (safety): delete keyword '{kw_root}' "
+                            f"inside a pipeline, wrapper or compound command "
+                            f"(tier={tier}). No files were moved.\n"
+                            f"Options:\n"
+                            f"  - use sassy_safe_delete(path) to stage the deletion\n"
+                            f"  - run a bare leading delete (e.g. 'rm path') so its "
+                            f"targets are staged to {_STAGING_FOLDER}/\n"
+                            f"  - or set interceptor.destructiveAction='confirm' to "
+                            f"switch to the confirm-token flow.\n"
+                            f"Delete keywords cannot be overridden with allow_pattern."
+                        )
                     return (
                         f"Command blocked (safety): matched destructive pattern "
                         f"'{keyword}' (tier={tier}). No files were moved.\n"

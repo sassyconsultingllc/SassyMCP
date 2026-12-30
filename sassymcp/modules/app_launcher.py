@@ -27,7 +27,39 @@ import time
 from typing import Any
 
 from sassymcp import _platform
+from sassymcp.modules._security import (
+    _DELETE_KEYWORDS,
+    detect_delete_intent,
+    pattern_tier,
+    validate_command_tiered,
+)
 from sassymcp.modules._security import validate_path as _validate_path
+
+# A launched program never shares the server's stdin/stdout: over the stdio
+# transport those are the JSON-RPC pipe.
+_DETACHED_STDIO = {
+    "stdin": subprocess.DEVNULL,
+    "stdout": subprocess.DEVNULL,
+    "stderr": subprocess.DEVNULL,
+}
+
+
+def _command_line_refusal(path: str, args: str) -> str | None:
+    """Run sassy_shell's block list and delete detector over `path args`."""
+    quoted_path = f'"{path}"' if '"' not in path else shlex.quote(path)
+    command = f"{quoted_path} {args}".strip()
+    ok, tier, err = validate_command_tiered(command)
+    if not ok and tier != "low":
+        return f"Refused: {err}"
+    is_del, kw = detect_delete_intent(command)
+    kw_root = kw.split(":", 1)[-1]
+    if is_del and (kw_root in _DELETE_KEYWORDS or pattern_tier(kw) != "low"):
+        return (
+            f"Refused: the command line matches the delete interceptor ('{kw}'). "
+            "Use sassy_safe_delete(path) to stage deletions, or sassy_shell, "
+            "which applies the same gate with staging and confirmation."
+        )
+    return None
 
 # ══════════════════════════════════════════════════════════════════════════
 # macOS — AppleScript / System Events
@@ -522,7 +554,16 @@ def register(server):
         if not ok:
             return {"error": err}
         p = P(path)
-        extra = shlex.split(args) if args else []
+        try:
+            extra = shlex.split(args, posix=not _platform.IS_WINDOWS) if args else []
+        except ValueError as e:
+            return {"error": f"Refused: args could not be parsed ({e}). Check the quoting."}
+        # The path plus args is a command line like any other: without
+        # this, sassy_launch_exe("/bin/sh", "-c 'rm -f x'") ran with no
+        # block-list and no delete interceptor.
+        refusal = _command_line_refusal(path, args)
+        if refusal:
+            return {"error": refusal}
 
         if _platform.IS_WINDOWS:
             if not p.is_file():
@@ -530,7 +571,9 @@ def register(server):
             if p.suffix.lower() not in (".exe", ".msi"):
                 return {"error": f"Only .exe and .msi files allowed, got: {p.suffix}"}
             try:
-                proc = subprocess.Popen([str(p)] + extra, creationflags=subprocess.DETACHED_PROCESS)
+                proc = subprocess.Popen(
+                    [str(p)] + extra, creationflags=subprocess.DETACHED_PROCESS,
+                    **_DETACHED_STDIO)
                 time.sleep(1)
                 return {"launched": path, "pid": proc.pid, "args": args or None}
             except Exception as e:
@@ -539,7 +582,7 @@ def register(server):
         if _platform.IS_MACOS and p.suffix.lower() == ".app":
             argv = ["open", str(p)] + (["--args", *extra] if extra else [])
             try:
-                proc = subprocess.Popen(argv)
+                proc = subprocess.Popen(argv, **_DETACHED_STDIO)
                 return {"launched": path, "pid": proc.pid, "method": "open", "args": args or None}
             except Exception as e:
                 return {"error": str(e)}
@@ -548,7 +591,7 @@ def register(server):
         if not p.is_file():
             return {"error": f"File not found: {path}"}
         try:
-            proc = subprocess.Popen([str(p)] + extra, start_new_session=True)
+            proc = subprocess.Popen([str(p)] + extra, start_new_session=True, **_DETACHED_STDIO)
             time.sleep(0.5)
             return {"launched": path, "pid": proc.pid, "args": args or None}
         except Exception as e:

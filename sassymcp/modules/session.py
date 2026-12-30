@@ -10,12 +10,17 @@ Essential for long-running processes like cargo build, wrangler dev, npm start.
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
 from sassymcp import _platform
 from sassymcp.modules import audit as _audit
-from sassymcp.modules._security import detect_delete_intent, validate_command
+from sassymcp.modules._security import (
+    _strip_quoted_strings,
+    detect_delete_intent,
+    validate_command,
+)
 
 
 def _register_hooks():
@@ -160,15 +165,94 @@ class _Session:
             await self.proc.stdin.drain()
 
     async def stop(self):
-        """Terminate the process."""
+        """Terminate the shell and everything it started, then reap it."""
+        from sassymcp.modules.shell import kill_and_reap, signal_process_group
         if self._reader_task:
             self._reader_task.cancel()
+        # The shell runs in its own process group (see start_session_impl):
+        # signal the group, so a `sleep`, dev server or build it started
+        # does not outlive the session. Done even when the shell itself
+        # has already exited, since its children may not have.
+        signal_process_group(self.proc, force=False)
         if self.is_alive():
             try:
-                self.proc.terminate()
                 await asyncio.wait_for(self.proc.wait(), timeout=5)
             except TimeoutError:
-                self.proc.kill()
+                pass
+        await kill_and_reap(self.proc)
+
+
+# Exited sessions kept so their last output can still be read.
+_MAX_DEAD_SESSIONS = 16
+
+
+def _prune_dead_sessions() -> None:
+    """Drop the oldest exited sessions beyond _MAX_DEAD_SESSIONS."""
+    dead = [n for n, sess in _sessions.items() if not sess.is_alive()]
+    for name in dead[: max(0, len(dead) - _MAX_DEAD_SESSIONS)]:
+        sess = _sessions.pop(name)
+        if sess._reader_task:
+            sess._reader_task.cancel()
+
+
+_SESSION_ESCAPE_CHARS = {"powershell": "`", "pwsh": "`", "cmd": "^"}
+_HEREDOC_RE = re.compile(r"<<-?\s*(?:\\)?([\"']?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def incomplete_input(text: str, shell: str) -> str | None:
+    """Why `text` would leave the shell waiting for more input, else None.
+
+    The block list and the delete interceptor judge each send on its own.
+    Input the shell joins with the NEXT send — a trailing line
+    continuation, an open quote, an open here-document — lets a command
+    be split across sends so that no single send contains it (`r\\` then
+    `m file` runs rm).
+    """
+    escape = _SESSION_ESCAPE_CHARS.get(shell, "\\")
+    if shell == "wsl" and _platform.IS_WINDOWS:
+        escape = "\\"
+    body = text.rstrip("\r\n")
+    trailing = len(body) - len(body.rstrip(escape))
+    if trailing % 2 == 1:
+        return f"input ends with an unescaped line continuation ('{escape}')"
+    quote = ""
+    i, n = 0, len(body)
+    quote_chars = '"' if shell == "cmd" else "\"'"
+    while i < n:
+        c = body[i]
+        if quote:
+            if c == escape and quote == '"' and shell != "cmd" and i + 1 < n:
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c == escape and shell != "cmd" and i + 1 < n:
+            i += 1
+        elif c in quote_chars:
+            quote = c
+        i += 1
+    if quote:
+        return f"input has an unclosed {quote} quote"
+    if escape == "\\":
+        lines = body.split("\n")
+        for idx, raw_line in enumerate(lines):
+            line = _strip_quoted_strings(raw_line)
+            for m in _HEREDOC_RE.finditer(line):
+                if m.start() and line[m.start() - 1] == "<":
+                    continue  # `<<<` here-string
+                if not any(later.strip() == m.group(2) for later in lines[idx + 1:]):
+                    return f"input opens a here-document ('<<{m.group(2)}') it does not close"
+    return None
+
+
+def _refuse_incomplete(text: str, shell: str) -> str | None:
+    why = incomplete_input(text, shell)
+    if why is None:
+        return None
+    return (
+        f"Refused: {why}. The shell would join it with the next input, and "
+        "the command gate checks each input on its own. Send the complete "
+        "command in one call."
+    )
 
 
 async def start_session_impl(name: str, shell: str = "", command: str = "") -> dict:
@@ -200,13 +284,21 @@ async def start_session_impl(name: str, shell: str = "", command: str = "") -> d
         shell = _platform.default_shell()
     if shell not in _SHELL_MAP_SESSION:
         return {"error": f"Unknown shell: {shell}. Use one of: {', '.join(_SHELL_MAP_SESSION)}"}
+    if command:
+        refusal = _refuse_incomplete(command, shell)
+        if refusal:
+            return {"error": refusal}
 
+    _prune_dead_sessions()
     try:
+        from sassymcp.modules.shell import process_group_kwargs
         proc = await _spawn_argv(
             *_SHELL_MAP_SESSION[shell],
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,  # Merge stderr into stdout
+            # Own process group, so stop() can take down what the shell started.
+            **process_group_kwargs(),
         )
         sess = _Session(name, proc, shell)
         sess._reader_task = asyncio.create_task(sess.start_reader())
@@ -256,6 +348,11 @@ def register(server):
             return {"error": f"No session '{name}'. Use sassy_session_list to see active sessions."}
         if not sess.is_alive():
             return {"error": f"Session '{name}' has exited (code: {sess.proc.returncode})"}
+
+        refusal = _refuse_incomplete(input_text, sess.shell)
+        if refusal:
+            _audit.log_intercept("sassy_session_send", "incomplete-input", input_text, [], [refusal])
+            return {"error": refusal, "session": name}
 
         # Gate the input same as a fresh shell invocation would be gated.
         ok, err = validate_command(input_text)

@@ -275,7 +275,15 @@ class SassyTokenVerifier(TokenVerifier):
         except (json.JSONDecodeError, OSError) as e:
             raise ValueError(f"Failed to parse tokens.json: {e}") from e
 
+        # Valid JSON of the wrong shape (a list, a string, a non-list
+        # "tokens") used to raise AttributeError out of the reload path.
+        if not isinstance(data, dict) or not isinstance(data.get("tokens", []), list):
+            raise ValueError("tokens.json is corrupt: expected an object with a \"tokens\" list")
+
         for entry in data.get("tokens", []):
+            if not isinstance(entry, dict):
+                logger.warning("Skipping non-object entry in tokens.json")
+                continue
             tok = entry.get("token", "")
             if not _token_format_valid(tok):
                 logger.warning(f"Skipping invalid token for client {entry.get('client_id', '?')}")

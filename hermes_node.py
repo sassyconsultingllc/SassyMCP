@@ -105,7 +105,8 @@ def classify(cmd):
 
     'run'    -> clean, eligible to execute (auto only if AUTORUN)
     'hold'   -> destructive/delete intent: surface for confirm, never auto-run
-    'refuse' -> hard blocklist hit (rm -rf, mkfs, the 'format' substring, ...)
+    'refuse' -> hard blocklist hit (rm -rf /, mkfs, format, reboot, ... at
+                command position, or inside a bash -c / python -c payload)
     """
     cmd = (cmd or "").strip()
     if not cmd:
