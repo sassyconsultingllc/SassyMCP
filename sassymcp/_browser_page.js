@@ -18,6 +18,8 @@
     return el;
   };
   const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+  // One control must not fill the snapshot: a page decides how long these are.
+  const cut = (s, n) => (s.length > n ? s.slice(0, n) + "\u2026" : s);
 
   // Position in the top window, through any same-origin frames.
   const box = (el) => {
@@ -57,19 +59,19 @@
   const describe = (el) => {
     const tag = el.tagName.toLowerCase();
     const type = tag === "input" ? el.type : "";
-    const out = { ref: ref(el), role: el.getAttribute("role") || (tag === "a" ? "link" : type || tag), name: name(el) };
+    const out = { ref: ref(el), role: cut(el.getAttribute("role") || (tag === "a" ? "link" : type || tag), 40), name: cut(name(el), 200) };
     if (type === "password") out.value = el.value ? "(set)" : "";
     else if (tag === "select") {
-      out.value = [...el.selectedOptions].map((o) => clean(o.text)).join(", ");
-      out.options = [...el.options].map((o) => clean(o.text));
+      out.value = cut([...el.selectedOptions].map((o) => clean(o.text)).join(", "), 500);
+      out.options = [...el.options].slice(0, 200).map((o) => cut(clean(o.text), 200));
     } else if (type === "checkbox" || type === "radio") out.checked = el.checked;
-    else if (el.matches("input:not([type=button],[type=submit],[type=file]),textarea")) out.value = el.value;
+    else if (el.matches("input:not([type=button],[type=submit],[type=file]),textarea")) out.value = cut(el.value, 2000);
     for (const a of ["checked", "expanded", "selected"]) {
       const v = el.getAttribute("aria-" + a);
       if (v !== null && !(a in out)) out[a] = v;
     }
     if (el.disabled || el.getAttribute("aria-disabled") === "true") out.disabled = true;
-    if (tag === "a") out.href = el.href;
+    if (tag === "a") out.href = cut(el.href, 500);
     return out;
   };
 
@@ -114,10 +116,43 @@
   };
 
   globalThis.sassy = {
-    snapshot() {
+    // At most maxText characters and maxElements controls, from the offsets on.
+    snapshot(maxText, textOffset, maxElements, elementOffset) {
       const elements = [], unreadable = [];
       walk(document, elements, unreadable);
-      return { url: location.href, title: document.title, text: text(document), elements, unreadable };
+      const all = text(document);
+      return {
+        url: location.href, title: cut(document.title, 500),
+        text: all.slice(textOffset, textOffset + maxText), text_length: all.length,
+        elements: elements.slice(elementOffset, elementOffset + maxElements), element_count: elements.length,
+        unreadable: unreadable.slice(0, 50).map((u) => cut(u, 500)),
+      };
+    },
+    hasText(wanted) { return text(document).includes(wanted); },
+    // True once the control has left the page or can no longer be seen.
+    gone(id) {
+      const el = refs.get(id)?.deref();
+      return !el || !el.isConnected || !visible(el);
+    },
+    // Scroll the nearest scrolling area around a control, or the page.
+    scroll(id, dx, dy, to) {
+      let el = id ? get(id) : null;
+      const doc = el ? el.ownerDocument : document;
+      const scrolls = (e) => {
+        const s = getComputedStyle(e);
+        return /auto|scroll|overlay/.test(s.overflowY + s.overflowX)
+          && (e.scrollHeight > e.clientHeight || e.scrollWidth > e.clientWidth);
+      };
+      while (el && !scrolls(el)) el = el.parentElement;
+      el = el || doc.scrollingElement || doc.documentElement;
+      if (to === "top") el.scrollTo({ top: 0, behavior: "instant" });
+      else if (to === "bottom") el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+      else el.scrollBy({ left: dx, top: dy, behavior: "instant" });
+      return {
+        x: Math.round(el.scrollLeft), y: Math.round(el.scrollTop),
+        max_x: Math.max(0, el.scrollWidth - el.clientWidth), max_y: Math.max(0, el.scrollHeight - el.clientHeight),
+        of: el === doc.scrollingElement || el === doc.documentElement ? "page" : ref(el),
+      };
     },
     // Where to click, after making sure the click would land on this element.
     target(id) {

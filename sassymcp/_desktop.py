@@ -16,7 +16,17 @@ What is private: pointer, keyboard, focus, windows, clipboard, and the D-Bus
 session bus. The bus matters because single-instance apps are activated over
 it: without a private one, "open Files" would open on the user's screen.
 
-What is not: the filesystem and the user account. This prevents accidents; it
+Other apps find their running instance through a lock or socket in their
+profile or in the runtime directory (Chromium does). So the XDG runtime,
+config, cache and data directories are private too, unless
+``desktop.shareProfile`` is set: an app started here is a fresh copy without
+the user's settings and sign-ins, not a new window of theirs. The same goes
+for whatever the server's shell commands keep in those directories (``gh``
+and ``git`` configuration under ~/.config, for example). The sound server
+is not passed on either.
+
+What is not: the filesystem and the user account. An app that keeps its
+profile directly in the home directory (Firefox) still finds it. This prevents accidents; it
 is not a sandbox. A shell command that names the real display explicitly can
 still reach it.
 
@@ -75,7 +85,14 @@ _FAMILY_WILD = 0xFFFF
 # Variables that would lead a child back to the user's own session.
 _CLEARED = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET",
             "SESSION_MANAGER", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN",
-            "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS")
+            "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS",
+            # The user's speakers and microphone.
+            "PULSE_SERVER", "PULSE_RUNTIME_PATH", "PULSE_COOKIE")
+_CLEARED_PREFIXES = ("PIPEWIRE_",)
+# Where apps keep the locks and sockets that lead a second copy to the first.
+# Each gets a directory of this name inside the desktop's run directory.
+_PRIVATE_DIRS = {"XDG_RUNTIME_DIR": "runtime", "XDG_CONFIG_HOME": "config",
+                 "XDG_CACHE_HOME": "cache", "XDG_DATA_HOME": "data"}
 # Toolkits prefer Wayland when they find a compositor socket, even with
 # DISPLAY set, so X11 is named explicitly.
 _FORCED = {"XDG_SESSION_TYPE": "x11", "GDK_BACKEND": "x11",
@@ -99,6 +116,8 @@ class _State:
         self.vnc_socket = ""
         self.procs: list[tuple[str, subprocess.Popen]] = []
         self.saved_env: dict[str, str | None] | None = None
+        self.wm_restarted = False
+        self.wm_lost = ""
 
 
 _state = _State()
@@ -146,11 +165,13 @@ def _preexec():
 
 
 def _spawn(name: str, argv: list[str], env: dict[str, str],
-           log_dir: Path, pass_fds: tuple[int, ...] = ()) -> subprocess.Popen:
+           log_dir: Path, pass_fds: tuple[int, ...] = (), tie: bool = True) -> subprocess.Popen:
+    """``tie=False`` for a child started off the main thread (see _preexec).
+    It is an X client, so it still ends when the display server does."""
     with open(log_dir / f"{name}.log", "ab") as log:
         proc = subprocess.Popen(
             argv, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            pass_fds=pass_fds, preexec_fn=_preexec(), cwd=str(log_dir))
+            pass_fds=pass_fds, preexec_fn=_preexec() if tie else None, cwd=str(log_dir))
     _state.procs.append((name, proc))
     return proc
 
@@ -170,7 +191,7 @@ def _runtime_base() -> Path:
 
     Kept short on purpose: a Unix socket path is limited to about 107 bytes.
     """
-    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    xdg = host_env().get("XDG_RUNTIME_DIR", "")  # the user's, not the desktop's own
     if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
         return Path(xdg)
     return Path(tempfile.gettempdir())
@@ -185,6 +206,19 @@ def _pid_start(pid: int) -> str:
         return ""
 
 
+def _in_use(run_dir: Path) -> bool:
+    """Whether any process still works in a run directory. Every child of a
+    desktop is started with it as working directory."""
+    for proc in Path("/proc").iterdir():
+        if proc.name.isdigit():
+            try:
+                if Path(os.readlink(proc / "cwd")) == run_dir:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def running_desktops() -> list[dict]:
     """Isolated desktops of this user whose server is alive.
 
@@ -197,10 +231,15 @@ def running_desktops() -> list[dict]:
         try:
             if d.is_symlink() or d.stat().st_uid != os.getuid():
                 continue
+            age = time.time() - d.stat().st_mtime
             info = json.loads((d / "state.json").read_text())
             alive = _pid_start(int(info["pid"])) == info["pid_start"] != ""
         except (OSError, ValueError, KeyError, TypeError):
-            continue  # still starting, or not ours
+            # No state yet: still starting, or its server was killed before
+            # it got that far. The second kind has no display server left.
+            if d != _state.dir and age > 4 * _START_TIMEOUT and not _in_use(d):
+                shutil.rmtree(d, ignore_errors=True)
+            continue
         if alive:
             found.append(info)
         else:
@@ -313,10 +352,25 @@ def _wait_for(check, timeout: float) -> bool:
     return False
 
 
+def _managed_keys() -> tuple[str, ...]:
+    """Every variable start() may change and stop() must put back."""
+    return (*_CLEARED, *_FORCED, *_PRIVATE_DIRS,
+            *(k for k in os.environ if k.startswith(_CLEARED_PREFIXES)))
+
+
 def _child_env(host: dict[str, str]) -> dict[str, str]:
-    env = {k: v for k, v in host.items() if k not in _CLEARED}
+    env = {k: v for k, v in host.items()
+           if k not in _CLEARED and not k.startswith(_CLEARED_PREFIXES)}
     env.update(_FORCED)
     return env
+
+
+def _private_dirs(run_dir: Path) -> dict[str, str]:
+    out = {}
+    for var, name in _PRIVATE_DIRS.items():
+        (run_dir / name).mkdir(mode=0o700, exist_ok=True)
+        out[var] = str(run_dir / name)
+    return out
 
 
 def _start_bus(env: dict[str, str], run_dir: Path) -> str:
@@ -325,11 +379,7 @@ def _start_bus(env: dict[str, str], run_dir: Path) -> str:
         raise DesktopError("dbus-daemon is not installed (apt install dbus-daemon)")
     # Services activated on this bus (xfconf, a keyring) get their own config
     # and data homes, so they cannot write to the user's live settings.
-    bus_env = dict(env)
-    for var, name in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
-                      ("XDG_CACHE_HOME", "cache")):
-        (run_dir / name).mkdir(mode=0o700, exist_ok=True)
-        bus_env[var] = str(run_dir / name)
+    bus_env = {**env, **_private_dirs(run_dir)}
     sock = run_dir / "bus"
     proc = _spawn("dbus", [exe, "--session", "--nofork", "--nopidfile",
                            f"--address=unix:path={sock}"], bus_env, run_dir)
@@ -338,7 +388,7 @@ def _start_bus(env: dict[str, str], run_dir: Path) -> str:
     return f"unix:path={sock}"
 
 
-def _start_wm(env: dict[str, str], run_dir: Path) -> str:
+def _start_wm(env: dict[str, str], run_dir: Path, tie: bool = True) -> str:
     """A window manager gives focus, stacking and title bars. Optional."""
     want = str(_cfg("desktop.wm", "auto")).strip().lower()
     if want == "none":
@@ -352,7 +402,7 @@ def _start_wm(env: dict[str, str], run_dir: Path) -> str:
         if not exe:
             continue
         wm_env = {**env, "XDG_CONFIG_HOME": str(run_dir / "config")}
-        proc = _spawn("wm", [exe, *argv[1:]], wm_env, run_dir)
+        proc = _spawn("wm", [exe, *argv[1:]], wm_env, run_dir, tie=tie)
         if _wait_for(lambda p=proc: p.poll() is not None, 0.7):
             logger.warning("window manager %s exited: %s", name, _log_tail(run_dir, "wm"))
             _state.procs.pop()
@@ -413,13 +463,15 @@ def _launch() -> None:
     number = _start_server(backend, size, auth, vnc_socket, server_env, run_dir)
     _write_xauth(auth, cookie, number)
     env["DISPLAY"], env["XAUTHORITY"] = f":{number}", str(auth)
+    if not _cfg("desktop.shareProfile", False):
+        env.update(_private_dirs(run_dir))
     env["DBUS_SESSION_BUS_ADDRESS"] = _start_bus(env, run_dir)
     _state.wm = _start_wm(env, run_dir)
 
     _state.backend, _state.size, _state.display = backend, size, f":{number}"
     if backend == "xvnc":
         _state.vnc_socket = str(vnc_socket)
-    for key in (*_CLEARED, *_FORCED):
+    for key in _managed_keys():
         if key in env:
             os.environ[key] = env[key]
         else:
@@ -457,7 +509,7 @@ def start() -> bool:
                 raise DesktopError(
                     "the isolated desktop is Linux-only so far. The sassy_browser_* "
                     "tools never use the mouse or keyboard on any system")
-            _state.saved_env = {k: os.environ.get(k) for k in (*_CLEARED, *_FORCED)}
+            _state.saved_env = {k: os.environ.get(k) for k in _managed_keys()}
             _launch()
             atexit.register(stop)
             logger.info("Isolated desktop on %s (%s, %s, wm=%s)", _state.display,
@@ -466,7 +518,7 @@ def start() -> bool:
         except Exception as e:
             _state.requested = True
             _teardown()
-            for key in _CLEARED:
+            for key in (*_CLEARED, *(k for k in os.environ if k.startswith(_CLEARED_PREFIXES))):
                 os.environ.pop(key, None)
             _state.error = str(e)
             logger.error("Isolated desktop unavailable, GUI tools are refused: %s", e)
@@ -488,6 +540,8 @@ def _teardown() -> None:
         shutil.rmtree(_state.dir, ignore_errors=True)
     _state.dir = None
     _state.display = _state.backend = _state.vnc_socket = _state.wm = ""
+    _state.wm_restarted = False
+    _state.wm_lost = ""
 
 
 def stop() -> None:
@@ -567,6 +621,33 @@ def screenshot(region: tuple[int, int, int, int] | None = None):
     return pyautogui.screenshot(region=region) if region else pyautogui.screenshot()
 
 
+def _check_helpers() -> list[str]:
+    """What stopped working although the display is up. A window manager
+    that exited is started again, once."""
+    problems = []
+    with _lock:
+        for name, proc in list(_state.procs):
+            if proc.poll() is None:
+                continue
+            if name == "dbus":
+                problems.append("the private session bus exited: apps that start through "
+                                "it will not open. Restart SassyMCP")
+            elif name == "wm":
+                _state.procs.remove((name, proc))
+                was, _state.wm = _state.wm, ""
+                if not _state.wm_restarted and _state.dir is not None:
+                    _state.wm_restarted = True
+                    _state.wm = _start_wm(dict(os.environ), _state.dir, tie=False)
+                if _state.wm:
+                    problems.append(f"the window manager {was} exited and was started again")
+                else:
+                    _state.wm_lost = (f"the window manager {was} exited: windows have no focus, "
+                                      "title bars or stacking. Restart SassyMCP")
+        if _state.wm_lost:
+            problems.append(_state.wm_lost)
+    return problems
+
+
 def status() -> dict:
     out: dict = {"mode": "isolated" if _state.requested else "shared", "active": active()}
     if not _state.requested:
@@ -578,8 +659,11 @@ def status() -> dict:
     if problem:
         out["error"] = problem
         return out
+    degraded = _check_helpers()
     out.update(display=_state.display, backend=_state.backend, size=_state.size,
                window_manager=_state.wm or None, watchable=bool(_state.vnc_socket))
+    if degraded:
+        out["degraded"] = degraded
     if _state.vnc_socket:
         out["watch_with"] = "sassymcp desktop view"
     return out

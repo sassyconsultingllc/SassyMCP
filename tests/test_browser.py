@@ -112,7 +112,8 @@ def test_confirmations_are_declined_unless_accepted(tools, site):
     tools["open"](url=site + "/")
     ref = _refs(tools)["Ask"]
     out = tools["click"](ref=ref)
-    assert out["title"] == "answer false" and "Delete it?" in out["notes"][0]
+    assert out["title"] == "answer false" and "dismissed" in out["notes"][0]
+    assert "Delete it?" in out["page_said_untrusted"][0]
     assert tools["click"](ref=ref, accept_dialog=True)["title"] == "answer true"
 
 

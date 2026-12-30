@@ -7,15 +7,19 @@ Security:
 - Package names validated against Android naming rules
 - Shell commands pass through blockedCommands check
 - screencap/rm use separate args (no f-string shell injection)
+- Host paths (push, pull, install, screencap) pass the same checks as the
+  file tools: a device tool must not read or overwrite what they may not
 """
 
 import asyncio
 import ipaddress
+import os
 
 from sassymcp import _platform
 from sassymcp.modules import audit as _audit
 from sassymcp.modules._security import (
     detect_delete_intent,
+    is_sensitive_read_path,
     validate_adb_device,
     validate_adb_package,
     validate_command,
@@ -65,6 +69,25 @@ async def _run_adb(*args, timeout=30):
                 pass
             return f"Timed out after {timeout}s"
         except FileNotFoundError: return "Error: adb not found"
+
+
+def host_path(path: str, write: bool) -> tuple[str, str | None]:
+    """A host path a device tool was given: (expanded path, why it is refused).
+
+    Reading means the file's bytes leave this machine for the device, so it
+    takes the file tools' read checks plus the credential denylist. Writing
+    takes their write checks. Shared with phone_screen and iphone.
+    """
+    from sassymcp.modules.fileops import _check_path, _check_write_path
+    path = os.path.expanduser(path)
+    if write:
+        return path, _check_write_path(path)
+    err = _check_path(path)
+    if not err:
+        denied, reason = is_sensitive_read_path(path)
+        if denied:
+            err = f"Refused: {reason}"
+    return path, err
 
 
 def _device_args(device: str) -> list[str]:
@@ -127,6 +150,9 @@ def register(server):
             args = _device_args(device)
         except ValueError as e:
             return f"Error: {e}"
+        local_path, err = host_path(local_path, write=True)
+        if err:
+            return f"Error: {err}"
         return await _run_adb(*(args + ["pull", remote_path, local_path]))
 
     @server.tool()
@@ -136,6 +162,9 @@ def register(server):
             args = _device_args(device)
         except ValueError as e:
             return f"Error: {e}"
+        local_path, err = host_path(local_path, write=False)
+        if err:
+            return f"Error: {err}"
         return await _run_adb(*(args + ["push", local_path, remote_path]))
 
     @server.tool()
@@ -145,6 +174,9 @@ def register(server):
             args = _device_args(device)
         except ValueError as e:
             return f"Error: {e}"
+        apk_path, err = host_path(apk_path, write=False)
+        if err:
+            return f"Error: {err}"
         return await _run_adb(*(args + ["install", "-r", apk_path]), timeout=120)
 
     @server.tool()
@@ -171,6 +203,9 @@ def register(server):
             d = _device_args(device)
         except ValueError as e:
             return f"Error: {e}"
+        local_path, err = host_path(local_path, write=True)
+        if err:
+            return f"Error: {err}"
         remote = "/sdcard/sassymcp_screen.png"
         # Use separate args — no f-string shell injection
         await _run_adb(*(d + ["shell", "screencap", "-p", remote]))
