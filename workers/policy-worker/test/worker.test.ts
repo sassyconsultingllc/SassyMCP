@@ -98,7 +98,7 @@ const BASE_BODY = {
 
 function evalRequest(
   body: unknown,
-  opts: { key?: string | null; instance?: string | null } = {},
+  opts: { key?: string | null; instance?: string | null; ip?: string } = {},
 ): Request {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (opts.key !== null) {
@@ -108,6 +108,7 @@ function evalRequest(
     headers["X-SassyMCP-Instance"] = opts.instance ?? TEST_INSTANCE;
   }
   headers["X-SassyMCP-Version"] = "1.16.0";
+  if (opts.ip) headers["CF-Connecting-IP"] = opts.ip;
   return new Request("https://policy.test/v1/policy/evaluate", {
     method: "POST",
     headers,
@@ -307,6 +308,123 @@ describe("rate limiting", () => {
     expect(body.code).toBe("rate_limited");
     expect(body.retry_after_seconds).toBeGreaterThanOrEqual(1);
     expect(typeof body.error).toBe("string");
+  });
+});
+
+describe("ship fixes", () => {
+  it("'browser' is a known group: allowed for pro, not 'ask'", async () => {
+    mockLs(LS_ACTIVE_PRO);
+    const res = await worker.fetch(
+      evalRequest({ ...BASE_BODY, group: "browser" }),
+      makeEnv(),
+    );
+    expect(res.status).toBe(200);
+    expect((await j(res)).decision).toBe("allow");
+  });
+
+  it("limits a client IP before the key is hashed or LS is called", async () => {
+    const fetchMock = vi.fn(async () => Response.json(LS_ACTIVE_PRO));
+    vi.stubGlobal("fetch", fetchMock as unknown as typeof fetch);
+    const env = makeEnv();
+    const ipHash = await hashLicenseKey("203.0.113.9");
+    const minute = Math.floor(Date.now() / 60_000);
+    await env.POLICY_KV.put(`rl:ip:${ipHash}:${minute}`, "1200");
+
+    const res = await worker.fetch(
+      evalRequest(BASE_BODY, { key: "random-key-1", ip: "203.0.113.9" }),
+      env,
+    );
+    expect(res.status).toBe(429);
+    expect((await j(res)).code).toBe("rate_limited");
+    expect(fetchMock).not.toHaveBeenCalled();
+    // nothing was written for the (random) key
+    const keyHash = await hashLicenseKey("random-key-1");
+    const store = (env.POLICY_KV as any).__store as Map<string, string>;
+    expect([...store.keys()].some((k) => k.includes(keyHash))).toBe(false);
+  });
+
+  it("random Bearer values from one IP stop reaching LemonSqueezy", async () => {
+    const fetchMock = vi.fn(async () =>
+      Response.json({ valid: false, error: "license_key not found." }, { status: 404 }),
+    );
+    vi.stubGlobal("fetch", fetchMock as unknown as typeof fetch);
+    const env = makeEnv();
+    let limited = 0;
+    for (let i = 0; i < 40; i++) {
+      const res = await worker.fetch(
+        evalRequest(BASE_BODY, { key: `random-key-${i}`, ip: "203.0.113.10" }),
+        env,
+      );
+      if (res.status === 429) limited++;
+    }
+    expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(30);
+    expect(limited).toBeGreaterThanOrEqual(10);
+  });
+
+  it("the license cache is per instance: a second instance is validated itself", async () => {
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const sent = String(init?.body ?? "");
+      return sent.includes("seat-1")
+        ? Response.json(LS_ACTIVE_PRO)
+        : Response.json(
+            { valid: false, error: "instance not found", license_key: { status: "inactive" } },
+            { status: 400 },
+          );
+    });
+    vi.stubGlobal("fetch", fetchMock as unknown as typeof fetch);
+    const env = makeEnv();
+
+    const first = await worker.fetch(evalRequest(BASE_BODY, { instance: "seat-1" }), env);
+    expect((await j(first)).decision).toBe("allow");
+    const second = await worker.fetch(evalRequest(BASE_BODY, { instance: "seat-forged" }), env);
+    expect((await j(second)).decision).toBe("deny");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // and the forged instance's answer did not poison the real one
+    const again = await worker.fetch(evalRequest(BASE_BODY, { instance: "seat-1" }), env);
+    expect((await j(again)).decision).toBe("allow");
+  });
+
+  it("a KV failure in metering still returns the decision (fail open)", async () => {
+    mockLs(LS_ACTIVE_PRO);
+    const env = makeEnv();
+    const kv = env.POLICY_KV as any;
+    const put = kv.put;
+    kv.put = async (key: string, value: string) => {
+      if (key.startsWith("usage:")) throw new Error("KV PUT failed: 500");
+      return put(key, value);
+    };
+    const res = await worker.fetch(evalRequest(BASE_BODY), env);
+    expect(res.status).toBe(200);
+    expect((await j(res)).decision).toBe("allow");
+  });
+
+  it("a KV failure in the rate limiter is a 503 envelope, not a decision (fail closed)", async () => {
+    const fetchMock = vi.fn(async () => Response.json(LS_ACTIVE_PRO));
+    vi.stubGlobal("fetch", fetchMock as unknown as typeof fetch);
+    const env = makeEnv();
+    (env.POLICY_KV as any).get = async () => {
+      throw new Error("KV GET failed: 503");
+    };
+    const res = await worker.fetch(evalRequest(BASE_BODY), env);
+    expect(res.status).toBe(503);
+    const body = await j(res);
+    expect(body.code).toBe("policy_unavailable");
+    expect(body.decision).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a failed license-cache write does not lose the decision", async () => {
+    mockLs(LS_ACTIVE_PRO);
+    const env = makeEnv();
+    const kv = env.POLICY_KV as any;
+    const put = kv.put;
+    kv.put = async (key: string, value: string) => {
+      if (key.startsWith("lic:")) throw new Error("KV PUT failed: 500");
+      return put(key, value);
+    };
+    const res = await worker.fetch(evalRequest(BASE_BODY), env);
+    expect(res.status).toBe(200);
+    expect((await j(res)).decision).toBe("allow");
   });
 });
 

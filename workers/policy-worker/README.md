@@ -153,7 +153,9 @@ is compromised, every connected local agent's licensing can be bypassed.
 - **KV data** contains only hashes, counters, and cached LS validation
   payloads (variant id, status, expiry, buyer email from LS). No license
   keys, ever.
-- **Rate limiting** (600 req/min/key, KV-backed sliding window) is abuse
+- **Rate limiting** (1200 req/min per client IP checked first, then
+  600 req/min/key, plus 30 LemonSqueezy lookups/min per IP for license-cache
+  misses; KV-backed sliding window) is abuse
   throttling, not billing — counters are approximate under concurrency.
   For money math, stream to Analytics Engine or a Durable Object.
 - **Fail-closed**: LS unreachable → `deny`. The one exception is the
