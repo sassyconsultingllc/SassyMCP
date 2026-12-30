@@ -7,7 +7,7 @@
 
 **One MCP server to replace them all.**
 
-**289 tools | 41 modules | 19 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
+**297 tools | 41 modules | 19 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
 
 *Last updated: 2026-11-08 — v1.18.0 | Apache-2.0, every tool included*
 
@@ -53,7 +53,7 @@ SassyMCP replaces **75+ individual MCP servers** — including [Desktop Commande
 
 ## Licensing
 
-**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 289 tools; there is no free/pro split and nothing is gated.
+**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 297 tools; there is no free/pro split and nothing is gated.
 
 Apache-2.0 also gives you an explicit patent grant from the contributors, and asks that redistributions keep the [LICENSE](LICENSE) and [NOTICE](NOTICE) files. Plain-English details are in [LICENSING.md](LICENSING.md).
 
@@ -133,7 +133,7 @@ The supervisor owns the runtime tree and makes it self-healing and **orphan-proo
 | **Prompts** | 0 | prompts | MCP slash-menu shortcuts (no tools — prompts only) |
 | **SelfMod** | 0 | — | Retired stub — self-modification removed (no tools) |
 
-*Counts generated from the registered tool set (289 tools across 41 modules, 19 groups; the `prompts` group exposes MCP prompts rather than tools).*
+*Counts generated from the registered tool set (297 tools across 41 modules, 19 groups; the `prompts` group exposes MCP prompts rather than tools).*
 
 *Full per-tool reference (generated): [docs/TOOLS.md](docs/TOOLS.md).*
 

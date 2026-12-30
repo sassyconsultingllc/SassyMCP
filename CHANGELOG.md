@@ -23,6 +23,57 @@ facing surfaces.
   links included. File tools cannot read the profile.
 - `sassy_desktop_status` says which desktop the GUI tools act on.
 
+- Five more browser tools: `sassy_browser_nav` (back, forward, reload),
+  `sassy_browser_scroll`, `sassy_browser_hover`, `sassy_browser_wait` and
+  `sassy_browser_downloads`. Click and press can answer a page's prompt.
+- Desktop input: `sassy_mouse_move`, `sassy_scroll` and `sassy_drag`.
+
+### Security
+
+- **Shell checks:** delete commands are seen behind `sudo`, `env`, a path,
+  parentheses, `find -delete` and inside `bash -c`; `allow_pattern` can no
+  longer waive them. The block list matches at command position, so
+  `git log --pretty=format:` and `ruff format` work, while `rm -fr /`,
+  `wipefs` and `poweroff` are now caught. Piping into a shell is refused.
+- **ssh option guard:** quoted or `=`-prefixed keywords, options hidden in
+  variables, `scp -S`, `sftp -D`, `rsync -e`, `core.sshCommand`, `GIT_SSH`
+  and `ext::` are refused.
+- **A session cannot loosen its own limits:** `sassy_set_config` refuses
+  `permission.*`, `interceptor.*`, `http.*`, `panel.*` and `auth.*`, and
+  `sassy_panel` no longer returns the panel token.
+- **Refusals from the offline gate and the rate limiter were ignored** and
+  the tool ran anyway. They now stop the call.
+- **File tools:** archive tools get the same path checks as the file tools,
+  and copy, move, zip, tar and safe-delete refuse a folder that holds
+  credentials. The OAuth store, TLS key, config and audit files in the
+  SassyMCP home cannot be read by file tools.
+- **Browser:** the private-address block now covers every request type and
+  cross-site frames; upload resolves `~` before its checks; downloads never
+  overwrite; page text is returned apart from the server's own notes.
+- **Phone tools:** text, key and package arguments can no longer run device
+  shell commands; an unreadable screen blocks instead of passing.
+- **Secrets in the audit log** are masked by value shape and header name,
+  not only by argument name.
+- **No token, no open port:** the server exits if it cannot create its
+  token while bound to a non-loopback address.
+- **Control panel:** content security policy, Host and cross-site checks;
+  the token leaves the address bar after the first load.
+
+### Changed
+
+- `sassy_zip` and `sassy_tar` refuse credential folders (they used to warn).
+- `sassy_env_set` refuses `SSH_*`, `PATH`, `LD_*`, `PYTHON*` and
+  `SASSYMCP_*`.
+- `sassy_processes` and `sassy_state_get` return objects; both failed output
+  validation before.
+- A licence is kept when the licence service is down; only a clear
+  inactive, expired or disabled answer removes it.
+- Updates download to a `.part` file, refuse downgrades and skip
+  prereleases unless asked.
+- Installer keeps timestamped backups, edits JSONC configs without losing
+  comments, and `--uninstall` removes the skill files it added.
+- stdio: child processes no longer inherit the protocol pipe (POSIX).
+
 ### Fixed
 
 - **Linux: one GUI tool call could end the server** when Python has no
