@@ -13,7 +13,10 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Supersede stale runs on a pull request only. On main every push finishes:
+  # a job still waiting for a hosted macOS runner used to be cancelled by the
+  # next push before it ran a single step, so main never got macOS coverage.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -23,8 +26,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.13"]
+        include:
+          # 3.12 is what the Dockerfile ships and a declared classifier.
+          - os: ubuntu-latest
+            python: "3.12"
+          # Hosted macOS runners are scarce: one job, on the newest Python,
+          # instead of two that queue until they are cancelled.
+          - os: macos-latest
+            python: "3.13"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,6 +52,31 @@ jobs:
         env:
           SASSYMCP_NO_UPDATE_CHECK: "1"
         run: uv run pytest -q
+
+  lint:
+    name: lint + dependency audit (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Advisory: a newly published CVE in a dependency must not turn every
+    # unrelated pull request red. The errors-only ruff step in `test` stays
+    # the blocking gate.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --locked --extra dev
+      - name: Lint (errors only - syntax, undefined names)
+        run: uv run ruff check . --select E9,F63,F7,F82
+      - name: Export locked requirements
+        run: uv export --locked --no-emit-project --format requirements-txt --output-file requirements-audit.txt
+      - name: Audit locked requirements for known vulnerabilities
+        run: uvx pip-audit --requirement requirements-audit.txt --require-hashes --disable-pip
 
   policy-worker:
     name: policy-worker tests
