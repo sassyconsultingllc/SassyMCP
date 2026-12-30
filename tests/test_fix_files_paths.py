@@ -13,6 +13,7 @@ here can touch the real home or the real SassyMCP state.
 """
 from __future__ import annotations
 
+import json
 import os
 import tarfile
 import threading
@@ -249,7 +250,7 @@ def test_read_file_caps_bytes_and_says_so(tools, home, tmp_path, monkeypatch):
     assert "TRUNCATED" in head and "line0000" in head and "line0099" not in head
     tail = tools["sassy_read_file"](str(f), offset=-2)
     assert "TRUNCATED" in tail and "line0099" in tail
-    multi = tools["sassy_read_multiple"](f'["{f}"]')
+    multi = tools["sassy_read_multiple"](json.dumps([str(f)]))
     assert "TRUNCATED" in multi and "line0099" not in multi
 
 
@@ -266,7 +267,7 @@ def test_read_multiple_accepts_non_array_json(tools, home, tmp_path):
     assert "file not found" in tools["sassy_read_multiple"]("5")
     f = tmp_path / "a.txt"
     f.write_text("hi")
-    assert "hi" in tools["sassy_read_multiple"](f'"{f}"')
+    assert "hi" in tools["sassy_read_multiple"](json.dumps(str(f)))
 
 
 def test_policy_error_fails_closed(home, tmp_path, monkeypatch):
@@ -301,7 +302,8 @@ def test_write_file_is_atomic(tools, home, tmp_path, monkeypatch):
         assert f.read_text() == "original", "a failed write must not truncate the target"
     assert tools["sassy_write_file"](str(f), "new content").startswith("Written")
     assert f.read_text() == "new content"
-    assert (f.stat().st_mode & 0o777) == 0o640, "permission bits survive the replace"
+    if os.name != "nt":  # Windows has no group/other permission bits
+        assert (f.stat().st_mode & 0o777) == 0o640, "permission bits survive the replace"
     assert [p.name for p in tmp_path.glob("keep.txt.*.tmp")] == []
 
 

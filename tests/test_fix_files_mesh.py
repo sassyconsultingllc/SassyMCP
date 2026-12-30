@@ -540,6 +540,7 @@ def test_cert_check_inspects_an_untrusted_certificate(self_signed_tls):
     assert out["verified"] is False and out["verify_error"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in cloudflared is a shebang script")
 def test_tunnel_stops_cloudflared_when_the_wrapper_fails(tmp_path, monkeypatch):
     pidfile = tmp_path / "pid"
     fake = tmp_path / "cloudflared"

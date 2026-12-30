@@ -79,7 +79,7 @@ def host_path(path: str, write: bool) -> tuple[str, str | None]:
     takes their write checks. Shared with phone_screen and iphone.
     """
     from sassymcp.modules.fileops import _check_path, _check_write_path
-    path = os.path.expanduser(path)
+    path = os.path.normpath(os.path.expanduser(path))
     if write:
         return path, _check_write_path(path)
     err = _check_path(path)
