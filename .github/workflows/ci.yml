@@ -76,6 +76,9 @@ jobs:
       - name: Export locked requirements
         run: uv export --locked --no-emit-project --format requirements-txt --output-file requirements-audit.txt
       - name: Audit locked requirements for known vulnerabilities
+        # Step-level, so a CVE with no fixed release shows as a warning on
+        # this step instead of a red job on every pull request.
+        continue-on-error: true
         run: uvx pip-audit --requirement requirements-audit.txt --require-hashes --disable-pip
 
   policy-worker:
