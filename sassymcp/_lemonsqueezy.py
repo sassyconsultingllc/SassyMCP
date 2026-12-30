@@ -222,23 +222,54 @@ def is_activation_success(resp: dict[str, Any]) -> bool:
     return bool(resp.get("activated"))
 
 
+# The only verdicts that may remove a local license. Everything else
+# (network error, 5xx, 429, a body with no verdict) is non-decisive.
+DECISIVE_STATUSES = frozenset({"inactive", "expired", "disabled"})
+
+
+def _http_status(resp: dict[str, Any]) -> int:
+    try:
+        return int(resp.get("_http_status", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def is_transient_http_failure(resp: dict[str, Any]) -> bool:
+    """True for answers that say nothing about the key itself: no usable
+    status, a server error, a throttle, or a request timeout."""
+    code = _http_status(resp)
+    return code < 200 or code >= 500 or code in (408, 429)
+
+
 def is_validation_active(resp: dict[str, Any]) -> tuple[bool, str]:
     """Returns (is_active, status_label).
 
     is_active is True only when LS reports the license as active AND
     we got a clean 2xx. Any other state — including network errors —
     returns (False, status_label) so the caller can decide whether to
-    remove the local file or leave it (typically: only remove on
-    explicit `inactive`/`expired`/`disabled`, never on network errors).
+    remove the local file or leave it (only remove on a label in
+    DECISIVE_STATUSES, never on network errors or HTTP failures).
+
+    A DECISIVE_STATUSES label is only ever returned for a well-formed
+    2xx/4xx answer carrying `license_key.status`; a 5xx, 429 or 408 is
+    reported as `http_<code>` whatever its body says.
     """
     if "_network_error" in resp:
         return False, "network_error"
-    if not (200 <= int(resp.get("_http_status", 0)) < 300):
-        return False, f"http_{resp.get('_http_status')}"
+    code = _http_status(resp)
+    if is_transient_http_failure(resp):
+        return False, f"http_{code}"
+    lk = resp.get("license_key")
+    status = lk.get("status") if isinstance(lk, dict) else None
+    if isinstance(status, str) and status in DECISIVE_STATUSES:
+        return False, status
+    if code >= 300:
+        return False, f"http_{code}"
     if not resp.get("valid"):
-        return False, resp.get("error") or "ls_returned_invalid"
-    status = (resp.get("license_key") or {}).get("status", "unknown")
-    return (status == "active"), status
+        return False, "ls_returned_invalid"
+    if status == "active":
+        return True, "active"
+    return False, "unknown"
 
 
 def _license_key_hash(license_key: str) -> str:

@@ -106,15 +106,18 @@ def test_patch_takes_backup_on_first_write(tmp_path: Path):
     assert "sassymcp" not in backup["mcpServers"]
 
 
-def test_patch_does_not_take_second_backup(tmp_path: Path):
+def test_patch_backs_up_before_every_overwrite(tmp_path: Path):
+    # Was test_patch_does_not_take_second_backup, which pinned "one backup
+    # ever". That rule let a later run reuse or replace the only backup; the
+    # contract is now a backup before every overwrite, original kept.
     client = _make_client(tmp_path)
     client.config_path.write_text(json.dumps({"mcpServers": {"existing": {"command": "x"}}}))
-    # Both return values are intentionally unused — the assertion below is about
-    # the backup count on disk, not the per-call result.
-    patch_client(client, Path("C:/sassy/sassymcp.exe"))
-    patch_client(client, Path("C:/different/sassymcp.exe"))
+    first = patch_client(client, Path("C:/sassy/sassymcp.exe"))
+    second = patch_client(client, Path("C:/different/sassymcp.exe"))
     backups = list(tmp_path.glob("test_config.json.sassymcp-backup-*"))
-    assert len(backups) == 1
+    assert len(backups) == 2
+    assert first.backup_path != second.backup_path
+    assert "sassymcp" not in json.loads(first.backup_path.read_text())["mcpServers"]
 
 
 # --- schema handling ---

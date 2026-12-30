@@ -8,6 +8,8 @@ Public CLI:
     sassymcp install --client claude  # only one client
     sassymcp install --dry-run        # show what would change
     sassymcp install --uninstall      # remove sassymcp from every config
+                                      # and the playbook files it deployed
+    sassymcp install --uninstall --purge  # also backups and ~/.sassymcp data
     sassymcp install --exe-path PATH  # override the exe path
     sassymcp install --json           # machine-readable output
     sassymcp install --auto-other     # internal: skip claude, used by DXT first-run
@@ -31,7 +33,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from sassymcp._atomic import atomic_write_json
+from sassymcp._atomic import atomic_write_bytes, atomic_write_json
 
 
 @dataclass
@@ -50,6 +52,7 @@ class PatchResult:
     client: str
     config_path: Path
     action: str                 # "added" | "updated" | "noop" | "uninstalled" | "skipped" | "error"
+                                # | "manual" (config has comments; exact steps in detail)
     backup_path: Path | None = None
     detail: str = ""
 
@@ -192,33 +195,239 @@ def _server_entry_for(client: ClientInfo, exe_path: Path) -> dict:
     return entry
 
 
+_BACKUP_MARK = ".sassymcp-backup-"
+_BACKUP_KEEP_NEWEST = 3
+
+
 def _backup_path_for(config_path: Path) -> Path:
     return config_path.with_suffix(config_path.suffix + time.strftime(_BACKUP_SUFFIX_FORMAT))
 
 
+def _backup_sort_key(backup: Path) -> tuple[str, int]:
+    """Order backups by their timestamp, then by the same-second counter."""
+    parts = backup.name.rsplit(_BACKUP_MARK, 1)[-1].split("-")
+    seq = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    return ("-".join(parts[:2]), seq)
+
+
+def _backups_of(config_path: Path) -> list[Path]:
+    """Every backup of config_path, oldest first."""
+    return sorted(config_path.parent.glob(config_path.name + _BACKUP_MARK + "*"),
+                  key=_backup_sort_key)
+
+
 def _ensure_backup(config_path: Path, *, dry_run: bool) -> Path | None:
-    """If config exists and no .sassymcp-backup-* sibling exists, take a
-    timestamped backup. Idempotent: a re-run after a backup exists is a noop.
+    """Take a timestamped backup of config_path before it is overwritten.
+
+    Called before EVERY overwrite, and never reuses a name, so a later run
+    cannot replace an earlier backup (which is how the user's original
+    config used to be lost on the second install). Retention: the oldest
+    backup (the pre-sassymcp original) plus the newest three.
     """
     if not config_path.exists():
         return None
-    siblings = list(config_path.parent.glob(config_path.name + ".sassymcp-backup-*"))
-    if siblings:
-        return siblings[0]  # already backed up
-    backup = _backup_path_for(config_path)
-    if not dry_run:
-        backup.write_bytes(config_path.read_bytes())
+    base = _backup_path_for(config_path)
+    backup = base
+    same_second = [b for b in _backups_of(config_path)
+                   if b.name == base.name or b.name.startswith(base.name + "-")]
+    if same_second:
+        # Count up from the highest suffix in use, never fill a gap left by
+        # pruning: a reused low number would sort as older than it is.
+        n = max(max(_backup_sort_key(b)[1], 1) for b in same_second) + 1
+        backup = base.with_name(f"{base.name}-{n}")
+    if dry_run:
+        return backup
+    backup.write_bytes(config_path.read_bytes())
+    backups = _backups_of(config_path)
+    if len(backups) > _BACKUP_KEEP_NEWEST + 1:
+        for stale in backups[1:-_BACKUP_KEEP_NEWEST]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
     return backup
 
 
-def _load_existing_config(config_path: Path) -> dict:
+def _strip_jsonc(text: str) -> str:
+    """Blank out // and /* */ comments and trailing commas, outside strings.
+
+    Every removed character becomes a space (newlines are kept), so the
+    result has the same length and offsets as the input: a position found
+    in the stripped text is the same position in the user's file.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    in_str = False
+    pending_comma = -1  # a comma not yet followed by a value
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            pending_comma = -1
+        elif ch == "/" and text[i + 1:i + 2] == "/":
+            while i < n and text[i] not in "\r\n":
+                out[i] = " "
+                i += 1
+            continue
+        elif ch == "/" and text[i + 1:i + 2] == "*":
+            end = text.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            for j in range(i, end):
+                if text[j] not in "\r\n":
+                    out[j] = " "
+            i = end
+            continue
+        elif ch == ",":
+            pending_comma = i
+        elif ch in "}]":
+            if pending_comma != -1:
+                out[pending_comma] = " "
+            pending_comma = -1
+        elif not ch.isspace():
+            pending_comma = -1
+        i += 1
+    return "".join(out)
+
+
+def _read_config(config_path: Path) -> tuple[dict, str, bool]:
+    """Return (parsed config, raw text, is_jsonc).
+
+    is_jsonc is True when the file only parses after comments / trailing
+    commas are removed (Zed settings.json, VS Code mcp.json). Such a file
+    must never be re-serialized: that would delete the user's comments.
+    Raises json.JSONDecodeError for a file that is corrupt either way.
+    """
     if not config_path.exists():
-        return {}
+        return {}, "", False
+    # Bytes, not read_text: universal newlines would turn CRLF into LF and
+    # the JSONC text edit would then rewrite every line ending in the file.
+    text = config_path.read_bytes().decode("utf-8")
+    is_jsonc = False
+    try:
+        cfg = json.loads(text or "{}")
+    except json.JSONDecodeError:
+        stripped = _strip_jsonc(text)
+        if stripped == text:
+            raise
+        cfg = json.loads(stripped if stripped.strip() else "{}")
+        is_jsonc = True
+    if not isinstance(cfg, dict):
+        raise json.JSONDecodeError("top-level value is not an object", text, 0)
+    return cfg, text, is_jsonc
+
+
+def _load_existing_config(config_path: Path) -> dict:
     # A JSONDecodeError propagates deliberately: refuse to clobber a corrupt
     # config, surface it to the caller. (This was an explicit
     # `except json.JSONDecodeError: raise`, which is what bare propagation
     # already does — the intent now lives in this comment instead.)
-    return json.loads(config_path.read_text(encoding="utf-8") or "{}")
+    return _read_config(config_path)[0]
+
+
+def _find_object_open(stripped: str, key: str | None) -> int | None:
+    """Offset of the `{` opening top-level member `key` in comment-free JSON
+    text, or of the top-level object itself when key is None."""
+    depth = 0
+    prev = ""
+    i, n = 0, len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and stripped[j] != '"':
+                j += 2 if stripped[j] == "\\" else 1
+            if depth == 1 and prev in "{," and key is not None:
+                k = j + 1
+                while k < n and stripped[k].isspace():
+                    k += 1
+                if stripped[k:k + 1] == ":":
+                    k += 1
+                    while k < n and stripped[k].isspace():
+                        k += 1
+                    try:
+                        name = json.loads(stripped[i:j + 1])
+                    except json.JSONDecodeError:
+                        return None
+                    if name == key:
+                        return k if stripped[k:k + 1] == "{" else None
+            prev = '"'
+            i = j + 1
+            continue
+        if ch in "{[":
+            if depth == 0 and ch == "{" and key is None:
+                return i
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return None
+
+
+_JSONC_CONTAINERS = {"mcpServers": "mcpServers", "servers": "servers",
+                     "context_servers": "context_servers"}
+
+
+def _jsonc_insert_entry(text: str, client: ClientInfo, expected: dict) -> str | None:
+    """Add the sassymcp entry to a JSONC config by a minimal text insertion.
+
+    Nothing the user wrote is moved or removed. Returns None when the
+    edit cannot be made safely (unsupported schema, or the result does
+    not parse to exactly `expected`), so the caller can fall back to
+    manual instructions instead of guessing.
+    """
+    container = _JSONC_CONTAINERS.get(client.schema)
+    if container is None:
+        return None
+    stripped = _strip_jsonc(text)
+    nl = "\r\n" if "\r\n" in text else "\n"
+    value = expected[container]["sassymcp"]
+    at = _find_object_open(stripped, container)
+    if at is not None:
+        pad = "    "
+        member = '"sassymcp": ' + json.dumps(value, indent=2)
+    else:
+        at = _find_object_open(stripped, None)
+        if at is None:
+            return None
+        pad = "  "
+        member = json.dumps(container) + ": " + json.dumps({"sassymcp": value}, indent=2)
+    member = member.replace("\n", nl + pad)
+    is_empty = stripped[at + 1:].lstrip()[:1] == "}"
+    new_text = text[:at + 1] + nl + pad + member + ("" if is_empty else ",") + text[at + 1:]
+    try:
+        if json.loads(_strip_jsonc(new_text)) != expected:
+            return None
+    except json.JSONDecodeError:
+        return None
+    return new_text
+
+
+def _manual_instructions(client: ClientInfo, cfg: dict, *, remove: bool = False) -> str:
+    """Exact steps for a config we will not rewrite because it has comments."""
+    where = client.schema
+    if remove:
+        return (f"config has comments (JSONC) and is left untouched: delete the "
+                f"\"sassymcp\" entry under \"{where}\" in {client.config_path} by hand")
+    if client.schema == "experimental.modelContextProtocolServers":
+        servers = cfg["experimental"]["modelContextProtocolServers"]
+        value = next(s for s in servers
+                     if "sassymcp" in str(s.get("transport", {}).get("command", "")).lower())
+        return (f"config has comments (JSONC) and is left untouched: in {client.config_path} "
+                f"add this item to the \"modelContextProtocolServers\" list under "
+                f"\"experimental\": {json.dumps(value)}")
+    value = cfg[where]["sassymcp"]
+    return (f"config has comments (JSONC) and is left untouched: in {client.config_path} "
+            f"set \"sassymcp\" under \"{where}\" to: {json.dumps(value)}")
 
 
 def patch_client(client: ClientInfo, exe_path: Path, *, dry_run: bool = False) -> PatchResult:
@@ -228,7 +437,7 @@ def patch_client(client: ClientInfo, exe_path: Path, *, dry_run: bool = False) -
                            action="skipped", detail="client not detected")
 
     try:
-        cfg = _load_existing_config(client.config_path)
+        cfg, text, is_jsonc = _read_config(client.config_path)
     except json.JSONDecodeError as e:
         return PatchResult(client=client.name, config_path=client.config_path,
                            action="error", detail=f"existing config is corrupt JSON: {e}")
@@ -239,9 +448,22 @@ def patch_client(client: ClientInfo, exe_path: Path, *, dry_run: bool = False) -
     if action == "noop":
         return PatchResult(client=client.name, config_path=client.config_path, action="noop")
 
+    new_text = None
+    if is_jsonc:
+        # Re-serializing would delete the user's comments. Insert the entry
+        # as text, or hand over exact instructions and change nothing.
+        if action == "added":
+            new_text = _jsonc_insert_entry(text, client, cfg)
+        if new_text is None:
+            return PatchResult(client=client.name, config_path=client.config_path,
+                               action="manual", detail=_manual_instructions(client, cfg))
+
     backup = _ensure_backup(client.config_path, dry_run=dry_run)
     if not dry_run:
-        atomic_write_json(client.config_path, cfg)
+        if new_text is not None:
+            atomic_write_bytes(client.config_path, new_text.encode("utf-8"))
+        else:
+            atomic_write_json(client.config_path, cfg)
 
     return PatchResult(client=client.name, config_path=client.config_path,
                        action=action, backup_path=backup)
@@ -254,7 +476,7 @@ def unpatch_client(client: ClientInfo, *, dry_run: bool = False) -> PatchResult:
                            action="skipped", detail="config file does not exist")
 
     try:
-        cfg = _load_existing_config(client.config_path)
+        cfg, _text, is_jsonc = _read_config(client.config_path)
     except json.JSONDecodeError as e:
         return PatchResult(client=client.name, config_path=client.config_path,
                            action="error", detail=f"existing config is corrupt JSON: {e}")
@@ -262,6 +484,10 @@ def unpatch_client(client: ClientInfo, *, dry_run: bool = False) -> PatchResult:
     removed = _remove_server_entry(cfg, client)
     if not removed:
         return PatchResult(client=client.name, config_path=client.config_path, action="noop")
+    if is_jsonc:
+        return PatchResult(client=client.name, config_path=client.config_path,
+                           action="manual",
+                           detail=_manual_instructions(client, cfg, remove=True))
 
     backup = _ensure_backup(client.config_path, dry_run=dry_run)
     if not dry_run:
@@ -451,13 +677,113 @@ def deploy_skill(client: ClientInfo, *, dry_run: bool = False) -> dict:
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
+        # The target may be the user's own file (~/.clinerules is a shared,
+        # user-authored path): never overwrite without a backup.
+        backup = _ensure_backup(target, dry_run=False)
         target.write_text(rendered, encoding="utf-8")
     except OSError as e:
         return {"client": client.name, "skill_target": str(target),
                 "action": "error", "detail": str(e)}
 
-    return {"client": client.name, "skill_target": str(target),
-            "action": "deployed", "detail": f"{len(rendered)} chars"}
+    result = {"client": client.name, "skill_target": str(target),
+              "action": "deployed", "detail": f"{len(rendered)} chars"}
+    if backup is not None:
+        result["backup"] = str(backup)
+    return result
+
+
+_SKILL_MARK = "# SassyMCP Tool Playbook"
+
+
+def _is_our_skill(path: Path) -> bool:
+    try:
+        return _SKILL_MARK in path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def remove_skill(client: ClientInfo, *, dry_run: bool = False) -> dict:
+    """Undo deploy_skill for this client.
+
+    Only a file that still holds our playbook is removed. If deploy_skill
+    replaced a file the user wrote (kept as the oldest backup), that file
+    is put back. The playbook's own backups go with it.
+    """
+    target = _skill_target_for(client)
+    if target is None:
+        return {"client": client.name, "skill_target": None, "action": "skipped",
+                "detail": "client does not support file-based rules"}
+    if not target.exists():
+        return {"client": client.name, "skill_target": str(target), "action": "noop",
+                "detail": "not deployed"}
+    if not _is_our_skill(target):
+        return {"client": client.name, "skill_target": str(target), "action": "skipped",
+                "detail": "file was not written by sassymcp; left in place"}
+
+    backups = _backups_of(target)
+    original = next((b for b in backups if not _is_our_skill(b)), None)
+    action = "restored" if original is not None else "removed"
+    if dry_run:
+        return {"client": client.name, "skill_target": str(target),
+                "action": f"would-{action[:-1] if action == 'restored' else 'remove'}",
+                "detail": ""}
+    try:
+        if original is not None:
+            os.replace(original, target)
+        else:
+            target.unlink()
+        for b in backups:
+            if b != original:
+                b.unlink(missing_ok=True)
+        if target.name == "SKILL.md" and not target.exists():
+            try:
+                target.parent.rmdir()  # only succeeds when empty
+            except OSError:
+                pass
+    except OSError as e:
+        return {"client": client.name, "skill_target": str(target),
+                "action": "error", "detail": str(e)}
+    return {"client": client.name, "skill_target": str(target), "action": action,
+            "detail": "your original file was put back" if original is not None else ""}
+
+
+def purge_data(clients: list[ClientInfo], *, dry_run: bool = False) -> dict:
+    """--uninstall --purge: delete config backups and the sassymcp data dir.
+
+    Never runs without --purge: the data dir holds the license, tokens,
+    persona and audit log.
+    """
+    import shutil
+
+    from sassymcp._paths import HOME
+
+    removed: list[str] = []
+    for c in clients:
+        for b in _backups_of(c.config_path):
+            removed.append(str(b))
+            if not dry_run:
+                try:
+                    b.unlink()
+                except OSError:
+                    pass
+    data_dir = HOME
+    try:
+        resolved = data_dir.resolve()
+        user_home = Path.home().resolve()
+    except OSError:
+        resolved, user_home = data_dir, Path.home()
+    # A misconfigured SASSYMCP_HOME must not turn --purge into `rm -rf ~`.
+    unsafe = (resolved == user_home or resolved in user_home.parents
+              or resolved == Path(resolved.anchor))
+    out = {"backups_removed": removed, "data_dir": str(data_dir), "data_dir_action": "noop"}
+    if unsafe:
+        out["data_dir_action"] = "refused"
+        out["detail"] = "data dir is a home or root directory; not deleting it"
+    elif data_dir.is_dir():
+        out["data_dir_action"] = "would-remove" if dry_run else "removed"
+        if not dry_run:
+            shutil.rmtree(data_dir, ignore_errors=True)
+    return out
 
 
 # --- CLI ------------------------------------------------------------------
@@ -484,7 +810,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--client", help="only patch this client (short_name), "
                    "or 'auto'/'all' to patch every detected client")
     p.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")
-    p.add_argument("--uninstall", action="store_true", help="remove sassymcp from every config")
+    p.add_argument("--uninstall", action="store_true",
+                   help="remove sassymcp from every config, and the playbook files it deployed")
+    p.add_argument("--purge", action="store_true",
+                   help="with --uninstall: also delete config backups and the "
+                        "sassymcp data directory (license, tokens, persona, audit log)")
     p.add_argument("--exe-path", help="override the exe path (default: locate self)")
     p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p.add_argument("--auto-other", action="store_true",
@@ -494,11 +824,20 @@ def main(argv: list[str] | None = None) -> int:
 
     args = p.parse_args(argv)
 
-    try:
-        exe_path = Path(args.exe_path) if args.exe_path else find_self_exe()
-    except RuntimeError as e:
-        print(f"Error: {e}", file=sys.stderr)
+    if args.purge and not args.uninstall:
+        print("Error: --purge only applies together with --uninstall.", file=sys.stderr)
         return 2
+
+    # Removing an entry needs no executable: requiring one made --uninstall
+    # exit 2 on any machine where sassymcp was no longer on PATH, which is
+    # exactly when people uninstall.
+    exe_path = None
+    if not args.uninstall:
+        try:
+            exe_path = Path(args.exe_path) if args.exe_path else find_self_exe()
+        except RuntimeError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 2
 
     clients = detect_clients()
     # `auto` / `all` are sentinels meaning "every known client" — identical
@@ -528,15 +867,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             results.append(patch_client(c, exe_path, dry_run=args.dry_run))
 
-    # Deploy the canonical tool playbook to each client's rules location.
-    # Skipped on --uninstall (we leave the skill files in place — they're
-    # harmless even without sassymcp registered) and on --no-skills.
+    # Deploy the canonical tool playbook to each client's rules location,
+    # or take it away again on --uninstall. Skipped on --no-skills.
     skill_results: list[dict] = []
-    if not args.uninstall and not args.no_skills:
+    if not args.no_skills:
         for c in clients:
-            if not c.detected:
-                continue
-            skill_results.append(deploy_skill(c, dry_run=args.dry_run))
+            if args.uninstall:
+                skill_results.append(remove_skill(c, dry_run=args.dry_run))
+            elif c.detected:
+                skill_results.append(deploy_skill(c, dry_run=args.dry_run))
+
+    purge_result = purge_data(clients, dry_run=args.dry_run) if args.purge else None
 
     if args.json:
         out = {
@@ -547,17 +888,24 @@ def main(argv: list[str] | None = None) -> int:
             } for r in results],
             "skill_deployments": skill_results,
         }
+        if purge_result is not None:
+            out["purge"] = purge_result
         print(json.dumps(out, indent=2))
     else:
         _print_table(results)
         if skill_results:
             print()
-            print("Tool-playbook deployments (cross-client tool-use guidance):")
+            print("Tool-playbook removals:" if args.uninstall else
+                  "Tool-playbook deployments (cross-client tool-use guidance):")
             for sr in skill_results:
                 target = sr.get("skill_target") or "(none — client does not support file-based rules)"
                 print(f"  {sr['client']:20} | {sr['action']:12} | {target}")
+        if purge_result is not None:
+            print()
+            print(f"Purge: {len(purge_result['backups_removed'])} backup(s), data dir "
+                  f"{purge_result['data_dir']}: {purge_result['data_dir_action']}")
 
-    return 0 if all(r.action != "error" for r in results) else 1
+    return 0 if all(r.action not in ("error", "manual") for r in results) else 1
 
 
 if __name__ == "__main__":

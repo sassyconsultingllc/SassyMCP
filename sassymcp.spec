@@ -12,6 +12,8 @@ import os
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_submodules
+
 block_cipher = None
 project_root = os.path.dirname(os.path.abspath(SPEC))
 
@@ -33,11 +35,21 @@ else:
     _PLATFORM_HIDDEN = []
     _PLATFORM_EXCLUDES = ['pywinauto']
 
+# Tool modules are loaded by name through `__import__` (server._import_module),
+# which PyInstaller's static analysis cannot follow. Collect the whole
+# package so a module added later cannot be silently left out of the frozen
+# build; the explicit entries below stay as the readable inventory.
+_SASSY_MODULES = collect_submodules('sassymcp.modules')
+
 a = Analysis(
     [os.path.join(project_root, 'sassymcp', 'server.py')],
     pathex=[project_root],
     binaries=[],
-    datas=[('sassymcp/_browser_page.js', 'sassymcp')],
+    datas=[
+        # Non-Python files the package reads at runtime, relative to __file__.
+        ('sassymcp/_browser_page.js', 'sassymcp'),      # modules/browser.py
+        ('sassymcp/skills/*.md', 'sassymcp/skills'),    # install.py skill deploy
+    ],
     hiddenimports=[
         # License + monetization (v1.6)
         'sassymcp.license',
@@ -108,6 +120,12 @@ a = Analysis(
         'sassymcp.modules.combos',
         'sassymcp.modules.prompts',
         'sassymcp.modules._confirm',
+        # More __import__-only tool groups (same failure mode as above).
+        'sassymcp.modules.batch',
+        'sassymcp.modules.iphone',
+        'sassymcp.modules.offline',
+        'sassymcp.modules.selfmod',
+        'sassymcp.modules.tool_profiles',
         # Infrastructure
         'sassymcp.modules.state_manager',
         'sassymcp.modules.observability',
@@ -157,7 +175,7 @@ a = Analysis(
         'cryptography.hazmat.primitives.serialization',
         'cryptography.hazmat.primitives.hashes',
         'cryptography.hazmat.backends',
-    ] + _PLATFORM_HIDDEN,
+    ] + _SASSY_MODULES + _PLATFORM_HIDDEN,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

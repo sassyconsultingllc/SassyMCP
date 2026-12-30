@@ -19,6 +19,7 @@ state-changing install is a deliberate command.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -38,6 +39,10 @@ logger = logging.getLogger("sassymcp.updater")
 GITHUB_API = "https://api.github.com/repos/sassyconsultingllc/SassyMCP/releases"
 PYPI_API = "https://pypi.org/pypi/sassymcp/json"
 CACHE_TTL_SECONDS = 300
+# A download may exceed the asset's declared size by this much before it is
+# aborted; with no declared size the absolute cap applies.
+DOWNLOAD_SIZE_SLACK = 1 << 20
+MAX_DOWNLOAD_BYTES = 1 << 30
 USER_AGENT = f"sassymcp/{__version__} (+https://github.com/sassyconsultingllc/SassyMCP)"
 
 
@@ -192,9 +197,14 @@ class Updater:
             "sources": sources,
         }
 
-    def _refresh(self, force: bool = False) -> dict[str, Any]:
+    def _refresh(self, force: bool = False, include_prerelease: bool = False) -> dict[str, Any]:
         now = time.time()
-        if not force and self._cache and (now - self._cache_ts) < CACHE_TTL_SECONDS:
+        if (
+            not force
+            and self._cache
+            and (now - self._cache_ts) < CACHE_TTL_SECONDS
+            and self._cache.get("_include_prerelease", False) == include_prerelease
+        ):
             return self._cache
         try:
             releases = self._http_json(GITHUB_API)
@@ -203,8 +213,12 @@ class Updater:
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
             return {"error": f"GitHub API unreachable: {e}"}
 
-        # Filter out drafts & sort newest-first by version tuple
-        published = [r for r in releases if not r.get("draft")]
+        # Filter out drafts (and prereleases unless asked) & sort newest-first
+        # by version tuple
+        published = [
+            r for r in releases
+            if not r.get("draft") and (include_prerelease or not r.get("prerelease"))
+        ]
         published.sort(key=lambda r: _normalize(r.get("tag_name", "0.0.0")), reverse=True)
 
         latest = published[0] if published else None
@@ -215,6 +229,7 @@ class Updater:
             "release_url": latest.get("html_url") if latest else None,
             "all_versions": [r.get("tag_name") for r in published[:20]],
             "_releases": published[:5],  # cached for downstream tools
+            "_include_prerelease": include_prerelease,
         }
         if result["latest"]:
             result["upgradable"] = _normalize(result["latest"]) > _normalize(__version__)
@@ -224,12 +239,14 @@ class Updater:
         self._cache_ts = now
         return result
 
-    def check(self, force: bool = False, include_pypi: bool = True) -> dict[str, Any]:
+    def check(self, force: bool = False, include_pypi: bool = True,
+              include_prerelease: bool = False) -> dict[str, Any]:
         """Check for a newer SassyMCP release across GitHub and PyPI.
 
         Returns status from both sources and an overall upgradable flag.
+        Prereleases are ignored unless include_prerelease=True.
         """
-        state = self._refresh(force=force)
+        state = self._refresh(force=force, include_prerelease=include_prerelease)
         if "error" in state:
             return state
 
@@ -275,8 +292,9 @@ class Updater:
 
         return result
 
-    def list_assets(self, tag: str | None = None) -> dict[str, Any]:
-        state = self._refresh()
+    def list_assets(self, tag: str | None = None,
+                    include_prerelease: bool = False) -> dict[str, Any]:
+        state = self._refresh(include_prerelease=include_prerelease)
         if "error" in state:
             return state
         target_tag = tag or state["latest"]
@@ -369,17 +387,36 @@ class Updater:
         tag: str | None = None,
         dest_dir: str | None = None,
         require_checksum: bool = True,
+        allow_downgrade: bool = False,
+        include_prerelease: bool = False,
     ) -> dict[str, Any]:
         """Download an asset to staging. Does NOT execute it.
+
+        allow_downgrade (default False): a tag older than the running
+        version is refused, so a prompt-injected or mistaken call cannot
+        stage a release with known, since-fixed vulnerabilities.
 
         require_checksum (default True): refuse to stage the asset unless a
         SHA-256 sidecar verifies. Missing sidecar is a hard fail under the
         default (v1.16.0+ publish policy). Set require_checksum=False only
         for an audited legacy release that never published checksums.
         """
-        info = self.list_assets(tag=tag)
+        if include_prerelease:
+            info = self.list_assets(tag=tag, include_prerelease=True)
+        else:
+            info = self.list_assets(tag=tag)
         if "error" in info:
             return info
+        if not allow_downgrade and _normalize(str(info["tag"])) < _normalize(__version__):
+            return {
+                "error": (
+                    f"Release {info['tag']} is older than the running version "
+                    f"{__version__} — refusing to stage a downgrade."
+                ),
+                "tag": info["tag"],
+                "current": __version__,
+                "hint": "Pass allow_downgrade=True only for a deliberate rollback.",
+            }
         asset = next((a for a in info["assets"] if a["name"] == asset_name), None)
         if not asset:
             return {
@@ -396,21 +433,51 @@ class Updater:
         dest_root = Path(dest_dir) if dest_dir else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SassyMCP" / "updates"
         dest_root.mkdir(parents=True, exist_ok=True)
         dest = dest_root / asset_name
+        # Download under a temporary name: the final name only ever holds a
+        # complete file that passed the checksum policy below.
+        part = dest_root / f"{asset_name}.part"
+
+        def _discard_part() -> None:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+
+        declared = asset.get("size_bytes")
+        if isinstance(declared, int) and not isinstance(declared, bool) and declared >= 0:
+            max_bytes = declared + DOWNLOAD_SIZE_SLACK
+        else:
+            max_bytes = MAX_DOWNLOAD_BYTES
 
         # Stream + hash in one pass so we never have to re-read the file.
         import hashlib
         hasher = hashlib.sha256()
+        received = 0
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
+            with urllib.request.urlopen(req, timeout=300) as resp, open(part, "wb") as fh:
                 while True:
                     chunk = resp.read(1 << 20)
                     if not chunk:
                         break
+                    received += len(chunk)
+                    if received > max_bytes:
+                        break
                     fh.write(chunk)
                     hasher.update(chunk)
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (OSError, http.client.HTTPException) as e:
+            # OSError covers URLError, TimeoutError and a mid-stream
+            # ConnectionResetError; HTTPException covers IncompleteRead.
+            _discard_part()
             return {"error": f"Download failed: {e}", "url": url}
+        if received > max_bytes:
+            _discard_part()
+            return {
+                "error": "Download exceeds the size the release declares — refusing to stage.",
+                "url": url,
+                "declared_size_bytes": declared,
+                "max_bytes": max_bytes,
+            }
         actual_sha256 = hasher.hexdigest()
 
         expected_sha256, sidecar_name = self._fetch_checksum(info["tag"], asset_name)
@@ -424,10 +491,7 @@ class Updater:
                 # Hard fail — refuse to return a run command for a tampered
                 # download. Delete the bad file so it can't be invoked
                 # accidentally.
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
+                _discard_part()
                 return {
                     "error": "Checksum mismatch — refusing to install.",
                     "tag": info["tag"],
@@ -446,10 +510,7 @@ class Updater:
         else:
             checksum_status["status"] = "no_sidecar_published"
             if require_checksum:
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
+                _discard_part()
                 return {
                     "error": (
                         "No SHA-256 sidecar published for this release — "
@@ -470,6 +531,12 @@ class Updater:
                 "require_checksum=False. Verify the download out-of-band "
                 "before running."
             )
+
+        try:
+            os.replace(part, dest)
+        except OSError as e:
+            _discard_part()
+            return {"error": f"Could not stage download: {e}", "url": url}
 
         name_lower = asset_name.lower()
         # Staging dir for extracted bundles (same on every host).
@@ -528,14 +595,15 @@ def register(server) -> None:
     _frozen = getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
 
     @server.tool()
-    def sassy_update_check(force: bool = False) -> dict:
+    def sassy_update_check(force: bool = False, include_prerelease: bool = False) -> dict:
         """Check for a newer SassyMCP release across GitHub Releases and PyPI.
 
         Caches the result for 5 minutes; pass force=True to bypass the cache.
+        Prereleases are skipped unless include_prerelease=True.
         Returns the newest version found, source breakdown, and the upgrade
         command suited to the running install.
         """
-        return upd.check(force=force)
+        return upd.check(force=force, include_prerelease=include_prerelease)
 
     @server.tool()
     def sassy_update_list(tag: str | None = None) -> dict:
@@ -551,8 +619,12 @@ def register(server) -> None:
         return upd.changelog(tag=tag)
 
     @server.tool()
-    def sassy_update_apply(asset_name: str, tag: str | None = None, dest_dir: str | None = None) -> dict:
+    def sassy_update_apply(asset_name: str, tag: str | None = None, dest_dir: str | None = None,
+                           allow_downgrade: bool = False) -> dict:
         """Download an asset to staging. Returns the path + a run command.
+
+        A tag older than the running version is refused unless
+        allow_downgrade=True (deliberate rollback).
 
         Does NOT execute the installer — the user runs the returned command
         when ready. Disabled in packaged/frozen builds so marketplace installs
@@ -569,7 +641,8 @@ def register(server) -> None:
                 ),
                 "runtime": "frozen",
             }
-        return upd.apply(asset_name=asset_name, tag=tag, dest_dir=dest_dir)
+        return upd.apply(asset_name=asset_name, tag=tag, dest_dir=dest_dir,
+                         allow_downgrade=allow_downgrade)
 
     server.updater = upd
     logger.info(

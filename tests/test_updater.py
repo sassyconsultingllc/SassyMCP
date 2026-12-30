@@ -95,7 +95,10 @@ def test_apply_refuses_without_sidecar(tmp_path, monkeypatch):
         urllib.request, "urlopen", lambda *a, **k: _FakeResp()
     )
     dest = tmp_path / "updates"
-    result = upd.apply("sassymcp.exe", tag="v1.16.0", dest_dir=str(dest))
+    # v1.16.0 is older than the running version: the downgrade guard would
+    # refuse first, and this test is about the sidecar policy.
+    result = upd.apply("sassymcp.exe", tag="v1.16.0", dest_dir=str(dest),
+                       allow_downgrade=True)
     assert "error" in result
     assert "sidecar" in result["error"].lower()
     staged = dest / "sassymcp.exe"
@@ -123,7 +126,8 @@ def test_apply_allows_legacy_without_sidecar_when_opted_out(tmp_path, monkeypatc
     )
     dest = tmp_path / "updates"
     result = upd.apply(
-        "sassymcp.exe", tag="v1.14.0", dest_dir=str(dest), require_checksum=False
+        "sassymcp.exe", tag="v1.14.0", dest_dir=str(dest), require_checksum=False,
+        allow_downgrade=True,  # legacy release, older than the running version
     )
     assert "error" not in result
     assert result.get("checksum", {}).get("status") == "no_sidecar_published"

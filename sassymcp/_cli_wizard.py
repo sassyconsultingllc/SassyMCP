@@ -173,8 +173,9 @@ def _print_banner(info: dict):
 def _action_install(_info: dict):
     print()
     print(_bold("Auto-detect AI agents and register SassyMCP"))
-    print(_dim("Scans Claude Desktop, Claude Code, Cursor, Cline, Continue, Windsurf,"))
-    print(_dim("Zed, VS Code, Grok Desktop and adds an mcpServers entry to each."))
+    from sassymcp.install import _CLIENT_REGISTRY
+    print(_dim("Scans " + ", ".join(name for name, *_ in _CLIENT_REGISTRY)))
+    print(_dim("and adds a server entry to each one it finds."))
     print()
     if not _confirm("Run install --client auto?"):
         return
@@ -191,10 +192,13 @@ def _action_install(_info: dict):
 def _action_install_specific(_info: dict):
     print()
     print(_bold("Configure one specific AI agent"))
-    choices = ["claude-desktop", "claude-code", "cursor", "cline", "continue",
-               "windsurf", "zed", "vscode", "grok"]
-    for i, c in enumerate(choices, 1):
-        print(f"  {i:>2}) {c}")
+    # Built from the installer's own registry: a hand-kept list here once
+    # offered names (`claude-desktop`, `claude-code`) that `install --client`
+    # does not know, so picking them exited 2.
+    from sassymcp.install import _CLIENT_REGISTRY
+    choices = [short for _name, short, *_ in _CLIENT_REGISTRY]
+    for i, (name, short, *_rest) in enumerate(_CLIENT_REGISTRY, 1):
+        print(f"  {i:>2}) {name} ({short})")
     print()
     sel = _prompt("Pick a number (or blank to cancel)")
     if sel is None or not sel:
@@ -257,9 +261,13 @@ def _action_license(info: dict):
             print(_dim("Legacy / self-signed key — no LS to re-check against."))
             _pause()
             return
-        asyncio.run(_ls_revalidate(data, ls_key, ls_inst))
+        failure = asyncio.run(_ls_revalidate(data, ls_key, ls_inst))
         post = validate_license()
-        print(_green(f"Re-checked: tier={post.get('tier')} valid={post.get('valid')}"))
+        if failure:
+            print(_yellow(f"Could not re-check ({failure}); the local license is "
+                          f"unchanged: tier={post.get('tier')} valid={post.get('valid')}"))
+        else:
+            print(_green(f"Re-checked: tier={post.get('tier')} valid={post.get('valid')}"))
         _pause()
     elif sel == "4":
         if not _confirm("Deactivate this machine's seat?", default=False):
