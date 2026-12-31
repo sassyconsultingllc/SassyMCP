@@ -3,7 +3,7 @@
   "name": "io.github.sassyconsultingllc/sassymcp",
   "title": "SassyMCP",
   "description": "One MCP server that replaces 75+ — 310 tools in a single exe, smart-loaded.",
-  "version": "1.16.0",
+  "version": "1.21.2",
   "repository": {
     "url": "https://github.com/sassyconsultingllc/SassyMCP",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "sassymcp",
-      "version": "1.16.0",
+      "version": "1.21.2",
       "transport": {
         "type": "stdio"
       }

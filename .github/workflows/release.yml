@@ -10,8 +10,11 @@ on:
     # Allow manual builds against any branch without tagging. The build jobs
     # produce artifacts; the release/publish jobs only fire on real tag pushes.
 
+# Least privilege: every job reads the repository and nothing else unless it
+# says so itself. Only `release` may write (create the release, sign, attest);
+# only the jobs that use OIDC get `id-token: write`.
 permissions:
-  contents: write   # needed for gh release create
+  contents: read
 
 env:
   # Opt in to Node 24 for all JavaScript actions in this workflow. Github
@@ -20,6 +23,27 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
+  test:
+    name: Tests (locked dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --locked --extra dev
+      - name: Version is the same in every file that carries it
+        run: uv run python scripts/stamp_version.py --check
+      - name: Tests
+        env:
+          SASSYMCP_NO_UPDATE_CHECK: "1"
+        run: uv run pytest -q
+
   build-exe:
     name: Build sassymcp.exe (Windows)
     runs-on: windows-latest
@@ -30,11 +54,13 @@ jobs:
       version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
-          cache: pip
+          enable-cache: true
 
       - name: Read version from sassymcp/__init__.py
         id: version
@@ -51,9 +77,12 @@ jobs:
 
       - name: Verify tag matches __version__
         if: startsWith(github.ref, 'refs/tags/')
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          SOURCE_VERSION: ${{ steps.version.outputs.value }}
         run: |
-          $tagVersion = "${{ github.ref_name }}".TrimStart("v")
-          $sourceVersion = "${{ steps.version.outputs.value }}"
+          $tagVersion = $env:REF_NAME.TrimStart("v")
+          $sourceVersion = $env:SOURCE_VERSION
           if ($tagVersion -ne $sourceVersion) {
             Write-Error "Tag $tagVersion does not match __version__ $sourceVersion. Bump sassymcp/__init__.py before tagging."
             exit 1
@@ -65,14 +94,15 @@ jobs:
         # fallbacks, so excluding them keeps the shipped exe at ~35 MB
         # instead of ~73 MB. Users who need OCR or playwright
         # screenshots install those into their own Python.
+        # The runtime dependencies come from uv.lock, exact versions and
+        # hashes. PyInstaller is a build tool and is not in the lock.
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller
-          python -m pip install -e .
+          uv sync --locked
+          uv pip install pyinstaller
 
       - name: Build sassymcp.exe via PyInstaller
         run: |
-          pyinstaller --clean --noconfirm sassymcp.spec
+          uv run --no-sync pyinstaller --clean --noconfirm sassymcp.spec
 
       - name: Verify exe exists
         run: |
@@ -108,6 +138,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -164,6 +196,8 @@ jobs:
     # parallel with build-exe to shave a few minutes off the pipeline.
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -174,19 +208,11 @@ jobs:
       - name: Sync sassymcp-vscode/package.json version with __init__.py
         # The package.json version drives the produced .vsix filename. Keep
         # it locked to the canonical __version__ so the VSIX, the DXT, and
-        # the GitHub release tag all carry the same string.
+        # the GitHub release tag all carry the same string. The script is
+        # standard library only and a no-op when the files already agree.
         run: |
           set -euo pipefail
-          version=$(python3 -c 'import re,sys; m=re.search(r"__version__\s*=\s*\"([^\"]+)\"", open("sassymcp/__init__.py").read()); print(m.group(1)) if m else sys.exit("could not parse __version__")')
-          echo "Syncing sassymcp-vscode/package.json to version $version"
-          # Update only the top-level "version" field. jq preserves formatting
-          # well enough for our purposes; install jq if not present (it is on
-          # ubuntu-latest by default but be explicit).
-          which jq >/dev/null || sudo apt-get update && sudo apt-get install -y jq
-          tmp=$(mktemp)
-          jq --arg v "$version" '.version = $v' sassymcp-vscode/package.json > "$tmp"
-          mv "$tmp" sassymcp-vscode/package.json
-          # Show the change for the run log
+          python3 scripts/stamp_version.py
           grep '"version"' sassymcp-vscode/package.json | head -1
 
       - name: Install extension dependencies
@@ -246,11 +272,13 @@ jobs:
             arch: arm64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
-          cache: pip
+          enable-cache: true
 
       - name: Verify tag matches __version__
         if: startsWith(github.ref, 'refs/tags/')
@@ -268,21 +296,25 @@ jobs:
         # are lazy-imported with graceful fallbacks, mirroring build-exe. The
         # spec is platform-aware: pyobjc is pulled on macOS via sys_platform
         # markers, pywinauto is excluded.
+        # Runtime dependencies come from uv.lock; PyInstaller is not in it.
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller
-          python -m pip install -e .
+          uv sync --locked
+          uv pip install pyinstaller
 
       - name: Confirm runner arch
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          echo "uname -m: $(uname -m) (expected ${{ matrix.arch }})"
-          test "$(uname -m)" = "${{ matrix.arch }}"
+          echo "uname -m: $(uname -m) (expected $EXPECTED_ARCH)"
+          test "$(uname -m)" = "$EXPECTED_ARCH"
 
       - name: Build sassymcp via PyInstaller
-        run: pyinstaller --clean --noconfirm sassymcp.spec
+        run: uv run --no-sync pyinstaller --clean --noconfirm sassymcp.spec
 
       - name: Verify + smoke-test
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           test -f dist/sassymcp || { echo "PyInstaller did not produce dist/sassymcp"; exit 1; }
@@ -290,7 +322,7 @@ jobs:
           file dist/sassymcp
           # argparse exits 0 after --help — the success signal.
           ./dist/sassymcp --help >/dev/null
-          echo "OK (${{ matrix.arch }})"
+          echo "OK ($EXPECTED_ARCH)"
 
       - name: Upload per-arch artifact
         uses: actions/upload-artifact@v4
@@ -348,102 +380,24 @@ jobs:
           path: dist/sassymcp-macos
           if-no-files-found: error
 
-  release:
-    name: GitHub Release
+  build-dist:
+    name: Build sdist + wheel
     runs-on: ubuntu-latest
-    needs: [build-exe, build-dxt, build-vsix, build-macos-universal]
-    # Only fire on real tag pushes; workflow_dispatch builds the artifacts
-    # for verification but never publishes a release.
-    if: startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 10
+    # Built once here; `release` signs and attests these exact files and
+    # `publish-pypi` uploads them, so what PyPI serves is what was attested.
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
         with:
-          path: release-artifacts
+          persist-credentials: false
 
-      - name: List downloaded artifacts
-        run: find release-artifacts -type f
-
-      - name: Look up release notes for this version
-        id: notes
-        run: |
-          set -euo pipefail
-          version="${{ github.ref_name }}"
-          notes_file="docs/releases/${version}.md"
-          if [ -f "$notes_file" ]; then
-            echo "notes_file=$notes_file" >> "$GITHUB_OUTPUT"
-            echo "Using $notes_file"
-          else
-            echo "notes_file=" >> "$GITHUB_OUTPUT"
-            echo "No docs/releases/${version}.md — falling back to auto-generated notes"
-          fi
-
-      - name: Generate SHA256SUMS for release assets
-        run: |
-          set -euo pipefail
-          # One GNU coreutils-format sidecar covering every attached artifact.
-          # Updater and operators verify against this file; absence is now a
-          # hard fail in sassy_update_apply (require_checksum default True).
-          {
-            find release-artifacts -type f \( \
-              -name 'sassymcp.exe' -o -name 'sassymcp-macos' \
-              -o -name '*.dxt' -o -name '*.mcpb' -o -name '*.vsix' \
-            \) | sort | while read -r f; do
-              (cd "$(dirname "$f")" && sha256sum "$(basename "$f")")
-            done
-          } > SHA256SUMS
-          echo "=== SHA256SUMS ==="
-          cat SHA256SUMS
-          test -s SHA256SUMS
-
-      - name: Create GitHub Release with all artifacts
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          # The .mcpb MUST be attached: the MCP Registry listing's
-          # packages[].identifier is this exact release-asset URL. Drop it and
-          # the registry entry points at a 404.
-          if [ -n "${{ steps.notes.outputs.notes_file }}" ]; then
-            gh release create "${{ github.ref_name }}" \
-              release-artifacts/sassymcp-exe/sassymcp.exe \
-              release-artifacts/sassymcp-macos/sassymcp-macos \
-              release-artifacts/sassymcp-dxt/*.dxt \
-              release-artifacts/sassymcp-dxt/*.mcpb \
-              release-artifacts/sassymcp-vsix/*.vsix \
-              SHA256SUMS \
-              --title "${{ github.ref_name }}" \
-              --notes-file "${{ steps.notes.outputs.notes_file }}"
-          else
-            gh release create "${{ github.ref_name }}" \
-              release-artifacts/sassymcp-exe/sassymcp.exe \
-              release-artifacts/sassymcp-macos/sassymcp-macos \
-              release-artifacts/sassymcp-dxt/*.dxt \
-              release-artifacts/sassymcp-dxt/*.mcpb \
-              release-artifacts/sassymcp-vsix/*.vsix \
-              SHA256SUMS \
-              --title "${{ github.ref_name }}" \
-              --generate-notes
-          fi
-
-  publish-pypi:
-    name: Publish to PyPI
-    runs-on: ubuntu-latest
-    # Only on real tag pushes — workflow_dispatch must never publish.
-    if: startsWith(github.ref, 'refs/tags/')
-    permissions:
-      id-token: write   # OIDC for PyPI Trusted Publishing — no API token needed
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
+          enable-cache: true
 
       - name: Verify tag matches __version__
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
@@ -454,10 +408,7 @@ jobs:
           fi
 
       - name: Build sdist + wheel
-        run: |
-          set -euo pipefail
-          python -m pip install --upgrade pip build
-          python -m build
+        run: uv build
 
       - name: Verify registry ownership marker survives into package metadata
         # The MCP Registry verifies PyPI ownership by finding this exact string
@@ -476,6 +427,147 @@ jobs:
                        "<!-- mcp-name: io.github.sassyconsultingllc/sassymcp --> comment in README.md")
           print("mcp-name marker present")
           PY
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sassymcp-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    runs-on: ubuntu-latest
+    needs: [test, build-exe, build-dxt, build-vsix, build-macos-universal, build-dist]
+    # Only fire on real tag pushes; workflow_dispatch builds the artifacts
+    # for verification but never publishes a release.
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write       # gh release create
+      id-token: write       # keyless signing (cosign) and attestations
+      attestations: write   # actions/attest-build-provenance
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: List downloaded artifacts
+        run: find release-artifacts -type f
+
+      - name: Look up release notes for this version
+        id: notes
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes_file="docs/releases/${REF_NAME}.md"
+          if [ -f "$notes_file" ]; then
+            echo "notes_file=$notes_file" >> "$GITHUB_OUTPUT"
+            echo "Using $notes_file"
+          else
+            echo "notes_file=" >> "$GITHUB_OUTPUT"
+            echo "No $notes_file — falling back to auto-generated notes"
+          fi
+
+      - name: Collect release assets
+        # One flat directory holding exactly the files that get attached,
+        # so SHA256SUMS, the signature, the attestations and the upload all
+        # cover the same set. The per-arch macOS builds are inputs to the
+        # universal binary and are not shipped.
+        run: |
+          set -euo pipefail
+          mkdir assets
+          cp release-artifacts/sassymcp-exe/sassymcp.exe assets/
+          cp release-artifacts/sassymcp-macos/sassymcp-macos assets/
+          cp release-artifacts/sassymcp-dxt/*.dxt release-artifacts/sassymcp-dxt/*.mcpb assets/
+          cp release-artifacts/sassymcp-vsix/*.vsix assets/
+          cp release-artifacts/sassymcp-dist/*.whl release-artifacts/sassymcp-dist/*.tar.gz assets/
+          ls -la assets
+
+      - name: Generate SHA256SUMS for release assets
+        run: |
+          set -euo pipefail
+          # One GNU coreutils-format file covering every attached artifact.
+          # Updater and operators verify against this file; absence is a
+          # hard fail in sassy_update_apply (require_checksum default True).
+          (cd assets && sha256sum -- * > ../SHA256SUMS)
+          echo "=== SHA256SUMS ==="
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq "$(find assets -type f | wc -l)"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS (Sigstore keyless, this workflow's identity)
+        # No key exists: cosign gets a short-lived certificate for this
+        # workflow run's OIDC identity and records the signature in the
+        # public transparency log. The bundle holds the signature, the
+        # certificate and the log proof; sassy_update_apply and
+        # `cosign verify-blob` check it (docs/RELEASE-PROVENANCE.md).
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          # Read it back the way a user would, before anything is published.
+          cosign verify-blob --new-bundle-format \
+            --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            SHA256SUMS
+
+      - name: Attest build provenance for every asset
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            assets/*
+            SHA256SUMS
+
+      - name: Create GitHub Release with all artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+          NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+          # The .mcpb MUST be attached: the MCP Registry listing's
+          # packages[].identifier is this exact release-asset URL. Drop it and
+          # the registry entry points at a 404.
+          ls assets/*.mcpb >/dev/null
+          if [ -n "$NOTES_FILE" ]; then
+            notes=(--notes-file "$NOTES_FILE")
+          else
+            notes=(--generate-notes)
+          fi
+          gh release create "$REF_NAME" \
+            assets/* SHA256SUMS SHA256SUMS.sigstore.json \
+            --title "$REF_NAME" "${notes[@]}"
+
+  publish-pypi:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    # Every build and the test suite must pass first, so PyPI cannot ship a
+    # version whose other artifacts failed to build. It does not wait on
+    # `release` itself: a re-run after the GitHub Release already exists
+    # must still be able to finish the PyPI upload.
+    needs: [test, build-exe, build-dxt, build-vsix, build-macos-universal, build-dist]
+    # Only on real tag pushes — workflow_dispatch must never publish.
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      id-token: write   # OIDC for PyPI Trusted Publishing — no API token needed
+      contents: read
+    steps:
+      - name: Download the sdist + wheel built by build-dist
+        uses: actions/download-artifact@v4
+        with:
+          name: sassymcp-dist
+          path: dist
 
       - name: Publish to PyPI (Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -499,6 +591,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download DXT/MCPB artifact
         uses: actions/download-artifact@v4
@@ -569,7 +663,9 @@ jobs:
   publish-vsix:
     name: Publish VSIX to VS Code Marketplace
     runs-on: ubuntu-latest
-    needs: build-vsix
+    needs: [test, build-vsix]
+    permissions:
+      contents: read
     # GitHub Actions does not allow `secrets.*` in job-level `if`. Gate this
     # job on a repository VARIABLE (Settings -> Variables) instead. Set
     # PUBLISH_VSIX=true once VSCE_PAT is configured in repo secrets. Also
@@ -577,6 +673,8 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/') && vars.PUBLISH_VSIX == 'true' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:

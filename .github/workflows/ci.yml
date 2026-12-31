@@ -99,3 +99,26 @@ jobs:
           cache-dependency-path: workers/policy-worker/package-lock.json
       - run: npm ci
       - run: npm test --if-present
+
+  edge-workers:
+    name: ${{ matrix.worker }} tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [sassymcp-oauth, sassymcp-billing]
+    defaults:
+      run:
+        working-directory: ${{ matrix.worker }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ${{ matrix.worker }}/package-lock.json
+      - run: npm ci
+      - run: npm test

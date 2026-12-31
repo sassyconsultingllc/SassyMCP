@@ -1,7 +1,10 @@
 # Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
 # Container image for the Docker MCP catalog. The gateway speaks MCP over stdio.
 
-FROM python:3.12-slim-bookworm
+# Pinned by digest (multi-arch index, read from Docker Hub 2026-12-31; the
+# tag was last pushed 2026-12-19). To move it: look up the new digest of
+# python:3.12-slim-bookworm and change it here.
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

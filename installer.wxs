@@ -5,8 +5,9 @@
     .github/workflows/release.yml publishes sassymcp.exe, the DXT/MCPB
     bundle, the VSIX, and the macOS universal binary; no MSI job exists.
     build-msi.ps1 is the manual-build path (WiX 3.x) for anyone who needs
-    an MSI. This file is kept only as a manual-build reference (it still
-    pins Product Version="1.14.2" and an older file layout) and may be
+    an MSI. This file is kept only as a manual-build reference (its file
+    layout is older than the current build; the Product Version is kept
+    current by scripts/stamp_version.py) and may be
     stale. Do not treat it as the maintained installer definition.
   -->
   <!--
@@ -18,7 +19,7 @@
       candle -dExtractRoot=path\to\extract installer.wxs
   -->
   <?define ExtractRoot="dist\Most recent extract" ?>
-  <Product Id="*" Name="SassyMCP" Language="1033" Version="1.14.2" Manufacturer="SassyMCP Contributors" UpgradeCode="fcc4abb1-f2c1-4ecf-846b-12d7e1e6d72e">
+  <Product Id="*" Name="SassyMCP" Language="1033" Version="1.21.2" Manufacturer="SassyMCP Contributors" UpgradeCode="fcc4abb1-f2c1-4ecf-846b-12d7e1e6d72e">
     <!--
       perUser: SassyMCP is a user-mode CLI; no system services, no
       shared resources. Installing per-user means no UAC elevation,

@@ -45,6 +45,23 @@ DOWNLOAD_SIZE_SLACK = 1 << 20
 MAX_DOWNLOAD_BYTES = 1 << 30
 USER_AGENT = f"sassymcp/{__version__} (+https://github.com/sassyconsultingllc/SassyMCP)"
 
+# Sigstore keyless signature of SHA256SUMS, made by the release workflow.
+SUMS_BUNDLE_NAME = "SHA256SUMS.sigstore.json"
+SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
+# The certificate names the workflow file and the tag it ran for. GitHub
+# writes the repository name with its own capitalisation, so both are listed.
+SIGNER_REPOSITORIES = ("sassyconsultingllc/SassyMCP", "sassyconsultingllc/sassymcp")
+SIGNER_WORKFLOW = ".github/workflows/release.yml"
+MAX_BUNDLE_BYTES = 1 << 20
+
+
+def signer_identities(tag: str) -> list[str]:
+    """The certificate identities accepted for release `tag`."""
+    return [
+        f"https://github.com/{repo}/{SIGNER_WORKFLOW}@refs/tags/{tag}"
+        for repo in SIGNER_REPOSITORIES
+    ]
+
 
 def _normalize(v: str) -> tuple[int, ...]:
     """Parse '1.2.0', 'v1.2.0', '1.2.0-dev' to a comparable tuple.
@@ -102,6 +119,10 @@ class Updater:
     def __init__(self) -> None:
         self._cache: dict[str, Any] = {}
         self._cache_ts: float = 0.0
+        # Bytes of the checksum file _fetch_checksum last read, and its
+        # name: the signature is checked over exactly these bytes.
+        self._sums_bytes: bytes | None = None
+        self._sums_name: str | None = None
 
     def _http_json(self, url: str, timeout: float = 10.0) -> Any:
         req = urllib.request.Request(
@@ -346,17 +367,22 @@ class Updater:
         Returns (hex_digest, source_filename) on hit, (None, None) if no
         sidecar is published. The caller decides whether absence is fatal.
         """
+        self._sums_bytes = self._sums_name = None
         info = self.list_assets(tag=tag)
         if "error" in info:
             return None, None
         assets = info.get("assets") or []
-        # Per-asset .sha256 wins if present
-        sidecar = next((a for a in assets if a["name"] == f"{asset_name}.sha256"), None)
+        # Per-asset .sha256 wins if present, unless the release carries a
+        # signed SHA256SUMS: an unsigned sidecar must not outrank it.
+        names = {a["name"] for a in assets}
+        signed_sums = SUMS_BUNDLE_NAME in names and "SHA256SUMS" in names
+        sidecar = None if signed_sums else next(
+            (a for a in assets if a["name"] == f"{asset_name}.sha256"), None)
         # Otherwise the aggregate file
         if sidecar is None:
             sidecar = next(
-                (a for a in assets if a["name"] in ("SHA256SUMS", "checksums.txt", "SHA256SUMS.txt")),
-                None,
+                (a for a in assets if a["name"] == "SHA256SUMS"),
+                next((a for a in assets if a["name"] in ("checksums.txt", "SHA256SUMS.txt")), None),
             )
         if sidecar is None:
             return None, None
@@ -364,9 +390,11 @@ class Updater:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=30) as resp:
-                text = resp.read().decode("utf-8", errors="replace")
+                raw = resp.read()
         except (urllib.error.URLError, TimeoutError):
             return None, None
+        self._sums_bytes, self._sums_name = raw, sidecar["name"]
+        text = raw.decode("utf-8", errors="replace")
         # Parse "<hex>  <name>" lines and pick the row matching our asset
         for line in text.splitlines():
             line = line.strip()
@@ -380,6 +408,65 @@ class Updater:
             if len(digest) == 64 and (name == asset_name or sidecar["name"].endswith(".sha256")):
                 return digest, sidecar["name"]
         return None, None
+
+    def _verify_sums_signature(self, tag: str) -> dict[str, Any]:
+        """Check the Sigstore signature of the checksum file just fetched.
+
+        Returns {"verified": True, ...} when the bundle proves SHA256SUMS
+        was signed by this repository's release workflow running for `tag`
+        (certificate issued by GitHub Actions' OIDC issuer),
+        {"verified": False, "failed": True, ...} when a bundle is present
+        and does not verify, and {"verified": False, "reason": ...} when it
+        could not be checked: no bundle on the release (older releases) or
+        the optional `sigstore` package is not installed.
+        """
+        def skipped(reason: str) -> dict[str, Any]:
+            return {"verified": False, "summary": f"signature: not verified ({reason})",
+                    "reason": reason}
+
+        if self._sums_bytes is None or self._sums_name != "SHA256SUMS":
+            return skipped("the release has no SHA256SUMS file")
+        info = self.list_assets(tag=tag)
+        assets = [] if "error" in info else (info.get("assets") or [])
+        bundle_asset = next((a for a in assets if a["name"] == SUMS_BUNDLE_NAME), None)
+        if bundle_asset is None:
+            return skipped(f"this release has no {SUMS_BUNDLE_NAME}; releases before signing was added do not")
+        try:
+            from sigstore.errors import Error as SigstoreError
+            from sigstore.models import Bundle
+            from sigstore.verify import Verifier, policy
+        except ImportError:
+            return skipped("the sigstore package is not installed; `pip install sigstore` to check signatures")
+        try:
+            req = urllib.request.Request(bundle_asset["download_url"], headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                bundle_raw = resp.read(MAX_BUNDLE_BYTES + 1)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            return skipped(f"could not download {SUMS_BUNDLE_NAME}: {e}")
+        identities = signer_identities(tag)
+        try:
+            if len(bundle_raw) > MAX_BUNDLE_BYTES:
+                raise ValueError("bundle is larger than 1 MB")
+            bundle = Bundle.from_json(bundle_raw)
+            Verifier.production().verify_artifact(
+                self._sums_bytes,
+                bundle,
+                policy.AnyOf([policy.Identity(identity=i, issuer=SIGNER_ISSUER) for i in identities]),
+            )
+        except (SigstoreError, ValueError) as e:
+            return {
+                "verified": False, "failed": True,
+                "summary": f"signature: FAILED ({e})",
+                "reason": str(e), "expected_identity": identities[0],
+                "expected_issuer": SIGNER_ISSUER,
+            }
+        except Exception as e:  # trust root download, clock, parser
+            return skipped(f"sigstore could not run the check: {type(e).__name__}: {e}")
+        return {
+            "verified": True,
+            "summary": f"signature: verified ({identities[0]})",
+            "identity": identities[0], "issuer": SIGNER_ISSUER,
+        }
 
     def apply(
         self,
@@ -486,6 +573,23 @@ class Updater:
             "sha256_expected": expected_sha256,
             "sidecar": sidecar_name,
         }
+        # The checksum file is only as good as its origin: check who signed
+        # it before believing what it says.
+        signature = self._verify_sums_signature(info["tag"])
+        checksum_status["signature"] = signature["summary"]
+        if signature.get("failed"):
+            _discard_part()
+            return {
+                "error": "Signature check of SHA256SUMS failed — refusing to install.",
+                "tag": info["tag"],
+                "asset": asset_name,
+                "signature": signature,
+                "hint": (
+                    f"{SUMS_BUNDLE_NAME} does not prove that SHA256SUMS was "
+                    "signed by this project's release workflow for this "
+                    "tag. Do NOT run the asset."
+                ),
+            }
         if expected_sha256:
             if expected_sha256.lower() != actual_sha256.lower():
                 # Hard fail — refuse to return a run command for a tampered
@@ -585,6 +689,7 @@ class Updater:
             # it keep working.
             "via_gated_url": False,
             "checksum": checksum_status,
+            "signature": checksum_status["signature"],
         }
 
 
@@ -625,6 +730,13 @@ def register(server) -> None:
 
         A tag older than the running version is refused unless
         allow_downgrade=True (deliberate rollback).
+
+        The SHA-256 in the release's SHA256SUMS must match. When the release
+        also carries SHA256SUMS.sigstore.json and the optional `sigstore`
+        package is installed, the signature is checked first (it must come
+        from this project's release workflow for that tag) and a bad one
+        refuses the download. Otherwise the result says
+        "signature: not verified (reason)".
 
         Does NOT execute the installer — the user runs the returned command
         when ready. Disabled in packaged/frozen builds so marketplace installs
