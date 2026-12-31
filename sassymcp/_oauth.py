@@ -105,13 +105,14 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from sassymcp._paths import OAUTH_FILE
+from sassymcp._scopes import ALL_SCOPES
 from sassymcp.auth import SassyTokenVerifier, _check_file_permissions
 
 logger = logging.getLogger("sassymcp.oauth")
 
 # Scope vocabulary shared with the rest of SassyMCP (see the setup
 # wizard's default "read,write" and the bootstrap token's
-# ["read","write","admin"]). Advisory — tools do not enforce scopes.
+# ["read","write","admin"]). Enforced per tool call: see sassymcp._scopes.
 _OAUTH_SCOPES = ["read", "write", "admin"]
 _DEFAULT_SCOPES = ["read", "write"]
 
@@ -530,8 +531,28 @@ def _consent_page(
     scopes: list[str],
     request_id: str,
     error: str | None = None,
+    full_access_ticked: bool = False,
 ) -> str:
-    scope_text = ", ".join(scopes) if scopes else "(no scopes requested)"
+    from sassymcp._scopes import SCOPE_MEANING, describe, enforced
+
+    full_access = ""
+    scope_items = "".join(f"<li>{html.escape(line)}</li>" for line in describe(scopes))
+    if not enforced():
+        scope_items = ("<li>use every tool, shell commands included: scope checks "
+                       "are switched off (auth.enforceScopes is false)</li>")
+    else:
+        if "read" not in scopes:
+            scope_items += f"<li>{html.escape(SCOPE_MEANING['read'])} (any approved application can)</li>"
+        if "admin" not in scopes:
+            scope_items += ("<li>It will not be able to run shell commands or change "
+                            "SassyMCP settings, unless you also tick full access below.</li>")
+            full_access = (
+                "<p><label><input class=\"tick\" type=\"checkbox\" name=\"full_access\" value=\"yes\""
+                f"{' checked' if full_access_ticked else ''}> "
+                "Give full access: also "
+                f"{html.escape(SCOPE_MEANING['admin'])}. Tick this only for your own "
+                "applications.</label></p>"
+            )
     token_field = (
         "<p><label>Approval code — printed in the SassyMCP server console / log "
         "for this sign-in (looks like <code>ABCD-EFGH</code>):"
@@ -550,13 +571,15 @@ def _consent_page(
 {err}
 <p><strong>{html.escape(client_name)}</strong><br>
 <code>{html.escape(client_id)}</code> is requesting access to your SassyMCP server.</p>
-<p>Permissions: <code>{html.escape(scope_text)}</code></p>
+<p>If you approve, this application will be able to:</p>
+<ul>{scope_items}</ul>
 <p>After approval, the authorization code will be sent to:<br>
 <code>{html.escape(redirect_uri)}</code></p>
 <p class="warn">Only approve applications you trust. If you do not recognize the
 address above, click Deny — approving sends a login code to that address.
 If you did not start this sign-in yourself, click Deny.</p>
 <form method="post" action="/oauth/consent">
+{full_access}
 {token_field}
 <input type="hidden" name="request_id" value="{html.escape(request_id)}">
 <div class="row">
@@ -657,6 +680,7 @@ def create_consent_routes(provider: SassyOAuthProvider) -> list[Route]:
                     scopes=pending["scopes"],
                     request_id=request_id,
                     error=error,
+                    full_access_ticked=str(form.get("full_access", "")) == "yes",
                 ),
                 status_code=status,
             )
@@ -707,10 +731,16 @@ def create_consent_routes(provider: SassyOAuthProvider) -> list[Route]:
                 url, status_code=302, headers={"Cache-Control": "no-store"}
             )
 
+        # The operator, who has just proved who they are, may give more than
+        # the client asked for. Nothing the client sends can tick this box.
+        scopes = list(pending["scopes"])
+        if str(form.get("full_access", "")) == "yes":
+            scopes += [s for s in ALL_SCOPES if s not in scopes]
+
         code = secrets.token_urlsafe(32)  # 256 bits of entropy
         provider._codes[code] = AuthorizationCode(
             code=code,
-            scopes=pending["scopes"],
+            scopes=scopes,
             expires_at=time.time() + _CODE_LIFETIME,
             client_id=pending["client_id"],
             code_challenge=pending["code_challenge"],
@@ -718,7 +748,7 @@ def create_consent_routes(provider: SassyOAuthProvider) -> list[Route]:
             redirect_uri_provided_explicitly=pending["redirect_uri_provided_explicitly"],
             resource=pending["resource"],
         )
-        logger.info(f"Operator approved OAuth client {pending['client_id']}")
+        logger.info("Operator approved OAuth client %r with scopes %s", pending["client_id"], scopes)
         url = construct_redirect_uri(redirect_uri, code=code, state=state)
         resp = RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
         resp.delete_cookie(_CONSENT_COOKIE, path="/")

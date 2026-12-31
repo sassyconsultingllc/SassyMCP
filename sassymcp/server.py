@@ -22,6 +22,7 @@ Compatible with Claude Desktop, Grok Desktop, Cursor, Windsurf, and any MCP clie
 
 import asyncio
 import functools
+import inspect
 import json
 import logging
 import os
@@ -559,6 +560,55 @@ def _touch_peer_from_ctx():
         pass
 
 
+def _caller_token():
+    """The access token of the request being served, or None.
+
+    None means nobody to restrict: stdio (the local user), a direct call,
+    or HTTP with auth switched off. The token is read from the request
+    that carried this tool call (a stateful HTTP session's handler task
+    keeps the contextvars of the request that opened it, so the SDK's
+    auth contextvar alone would report the first request's token).
+    With auth on, a request that carries no token gets an empty one.
+    """
+    request = None
+    try:
+        from mcp.server.lowlevel.server import request_ctx
+        request = getattr(request_ctx.get(), "request", None)
+    except LookupError:
+        pass
+    scope = getattr(request, "scope", None)
+    user = scope.get("user") if isinstance(scope, dict) else None
+    access = getattr(user, "access_token", None)
+    if access is None:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+        access = get_access_token()
+    if access is None and request is not None and getattr(
+            getattr(mcp, "settings", None), "auth", None) is not None:
+        from mcp.server.auth.provider import AccessToken
+        access = AccessToken(token="", client_id="?", scopes=[])
+    return access
+
+
+def _scope_refusal(fn, tool_name: str, args: tuple, kwargs: dict) -> dict | None:
+    """The refusal for a call the caller's token scopes do not cover."""
+    from sassymcp import _scopes
+
+    access = _caller_token()
+    if access is None or not _scopes.enforced():
+        return None
+    arguments = kwargs
+    if args:
+        try:
+            arguments = inspect.signature(fn).bind_partial(*args, **kwargs).arguments
+        except (TypeError, ValueError):
+            arguments = kwargs
+    needed = _scopes.required_scope(tool_name, arguments)
+    held = set(access.scopes or [])
+    if needed is None or needed in held:
+        return None
+    return _scopes.refusal(tool_name, needed, held, access.client_id)
+
+
 def audit_tool(fn):
     """Decorator: audit logging, rate limiting, error recovery for every tool."""
     @functools.wraps(fn)
@@ -569,6 +619,16 @@ def audit_tool(fn):
 
         # Rate limiting
         group = get_group_for_tool(tool_name)
+
+        # Token scopes: `write` for tools that change things, `admin` for
+        # commands and safety settings (sassymcp._scopes). sassy_batch
+        # dispatches each inner tool through this same wrapper, so a batch
+        # is checked per operation.
+        denied = _scope_refusal(fn, tool_name, args, kwargs)
+        if denied is not None:
+            _audit_refusal(log_tool_call, tool_name,
+                           f"token lacks scope '{denied['missing_scope']}'")
+            raise ToolError(json.dumps(denied, indent=2))
 
         # Offline gate. Fires ONLY on a confirmed-offline probe and only for
         # tools that genuinely need egress — a fast, accurate refusal naming

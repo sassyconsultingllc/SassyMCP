@@ -441,14 +441,23 @@ def register(server):
         Creates a secure token and saves it to ~/.sassymcp/tokens.json.
         Use this token in SASSYMCP_AUTH_TOKEN env var or in client config.
 
-        Trust assumption (deliberate, not an oversight): this tool is NOT
-        gated by a confirmation — any MCP client that can call tools can
-        mint bearer tokens, equivalent to the `generate-token` CLI
-        subcommand. Gating it would break legitimate local automation that
-        bootstraps client auth. The flip side: a compromised or
-        prompt-injected model session can create persistent credentials, so
-        treat every minted token like a password and review
-        ~/.sassymcp/tokens.json if a session ever behaves unexpectedly.
+        Scopes are enforced on every tool call:
+          read   any valid token may call read-only tools.
+          write  needed for tools that change things (files, desktop and
+                 browser input, GitHub, devices).
+          admin  needed for sassy_shell, sassy_session_*, sassy_linux_exec,
+                 sassy_launch_exe and the tools that change the server's
+                 own settings, permissions and tokens, including this one.
+        A token made with the default "read,write" cannot run shell
+        commands; pass scopes="read,write,admin" for that.
+
+        Trust assumption (deliberate): there is no confirmation step. A
+        caller with the admin scope (or the local stdio user) can mint
+        tokens with any scopes, equivalent to the `generate-token` CLI
+        subcommand. A compromised or prompt-injected admin session can
+        therefore create persistent credentials, so treat every minted
+        token like a password and review ~/.sassymcp/tokens.json if a
+        session ever behaves unexpectedly.
 
         client_id: identifier for the client (e.g. "claude-desktop", "grok", "cursor")
         scopes: comma-separated permissions (read, write, admin)
