@@ -312,6 +312,11 @@ _ASSIGNMENT_CONTEXT_WORDS = frozenset({
     "export", "env", "set", "setx", "declare", "typeset", "local", "readonly",
     "sudo", "doas", "nohup", "command", "exec", "time",
 })
+# sudo / doas / env long options whose value is the next word.
+_CTX_LONG_VALUE_FLAGS = frozenset({
+    "--user", "--group", "--host", "--prompt", "--chdir", "--role", "--type",
+    "--other-user", "--close-from", "--chroot", "--command-timeout", "--unset",
+})
 _GIT_EXEC_CONFIG_KEYS = frozenset({"core.sshcommand", "core.gitproxy"})
 _HOME_PREFIXES = ("${HOME}", "$HOME", "%USERPROFILE%", "$env:USERPROFILE")
 _PERCENT_VAR_RE = re.compile(r"%\w+%")
@@ -540,6 +545,12 @@ def _walk_ssh_argv(
                             f"{family} -D runs its value as a local program "
                             "instead of connecting over ssh"
                         )
+                    if family == "sftp" and c == "b":
+                        return True, "ssh-exec-option:batchfile", (
+                            "sftp -b runs a batch file, and a line starting "
+                            "with '!' in it runs a local command the command "
+                            "interceptor cannot see"
+                        )
                     if family in ("scp", "sftp") and c == "S" and value not in _PLAIN_SSH_PROGRAMS:
                         return True, "ssh-exec-option:program", (
                             f"{family} -S runs '{value}' as the local program "
@@ -689,11 +700,24 @@ def _detect_ssh_exec_argv_once(
     quoted = [q for _w, q in pairs]
     at_cmd_pos = True
     assign_ctx = False
+    # Short flags of the current sudo/env/doas-style word that take the
+    # next word as their value (`sudo -u x GIT_SSH=... git`): that value
+    # does not end the run of assignments.
+    ctx_value_flags = ""
+    ctx_value_next = False
     for idx, (w, was_quoted) in enumerate(pairs):
         if w in _SHELL_SEPARATORS:
             at_cmd_pos = True
             assign_ctx = False
+            ctx_value_next = False
             continue
+        if assign_ctx and ctx_value_next:
+            ctx_value_next = False
+            continue
+        if assign_ctx and w[:2] == "--":
+            ctx_value_next = w.lower() in _CTX_LONG_VALUE_FLAGS
+        elif assign_ctx and w[:1] == "-" and len(w) > 1:
+            ctx_value_next = w[-1] in ctx_value_flags
         if at_cmd_pos or assign_ctx or w[:5].lower() == "$env:":
             following = words[idx + 1] if idx + 1 < len(words) else ""
             if following == "=" and idx + 2 < len(words):
@@ -705,8 +729,9 @@ def _detect_ssh_exec_argv_once(
                 hit = _judge_exec_env(w, following)
                 if hit[0]:
                     return hit
-        if at_cmd_pos and w.lower() in _ASSIGNMENT_CONTEXT_WORDS:
+        if (at_cmd_pos or assign_ctx) and _ssh_basename(w) in _ASSIGNMENT_CONTEXT_WORDS:
             assign_ctx = True
+            ctx_value_flags = _CMD_PREFIX_WORDS.get(_ssh_basename(w), "")
         elif assign_ctx and not (w.startswith(("-", "/")) or "=" in w or w.upper() in _EXEC_ENV_NAMES):
             assign_ctx = False
         base = _ssh_basename(w)
@@ -752,6 +777,12 @@ def _detect_ssh_exec_argv_once(
                 for later in words[idx + 1:]:
                     if later in _SHELL_SEPARATORS:
                         break
+                    if later.lower() == "-b" and _ssh_basename(w) == "psftp":
+                        return True, "ssh-exec-option:batchfile", (
+                            "psftp -b runs a batch file, and a line starting "
+                            "with '!' in it runs a local command the command "
+                            "interceptor cannot see"
+                        )
                     if later.lower() == "-load":
                         return True, "ssh-exec-option:saved-session", (
                             "PuTTY -load applies a saved session, which can "
@@ -1977,6 +2008,7 @@ def _sensitive_read_roots() -> list[Path]:
             # token, the license-activation secret.
             OAUTH_FILE, SSL_KEY, CONFIG_FILE,
             HOME / "control_panel.token", HOME / "lemonsqueezy.json",
+            HOME / "sbrowser_client.key",  # what Sassy Browser knows this client by
         ]
         # The audit trail (commands, paths, arguments), with its rotations.
         for stem in ("audit.log", "audit.jsonl"):

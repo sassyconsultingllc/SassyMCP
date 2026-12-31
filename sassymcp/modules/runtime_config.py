@@ -109,8 +109,13 @@ _DEFAULTS = {
     # sbrowser.tokenFile: the browser's mcp_token.txt. Empty = detect.
     "sbrowser.tokenFile": "",
     # sbrowser.allowRemote: connect to an address that is not this computer.
-    # The token then crosses the network unencrypted.
+    # The token is not sent, but the rest crosses the network unencrypted.
     "sbrowser.allowRemote": False,
+    # ── Token scopes (sassymcp._scopes) ───────────────────────────────
+    # auth.enforceScopes: a token needs `write` for tools that change
+    # things and `admin` for shell, sessions and safety settings. False
+    # restores the old behavior where any valid token could call any tool.
+    "auth.enforceScopes": True,
 }
 
 _config: dict = {}
@@ -280,6 +285,35 @@ _SESSION_LOCKED_KEYS = frozenset({
 })
 
 
+def _allowed_dirs_refusal(current: list, new: list) -> str | None:
+    """allowedDirectories may only be narrowed from a session.
+
+    An empty list means "no restriction", so emptying a set list, or
+    adding a directory that is not inside one already allowed, widens
+    what the file tools can reach.
+    """
+    from pathlib import Path
+
+    if not current:
+        return None  # nothing is restricted yet: any list narrows
+    where = (f"Widen it in the Control Panel (sassy_panel) or by editing "
+             f"{CONFIG_FILE}.")
+    if not new:
+        return ("allowedDirectories can only be narrowed through this tool; "
+                f"an empty list removes the restriction. {where}")
+    try:
+        roots = [Path(d).resolve() for d in current]
+        for d in new:
+            r = Path(d).resolve()
+            if not any(r == root or root in r.parents for root in roots):
+                return ("allowedDirectories can only be narrowed through this "
+                        f"tool; '{d}' is outside the current list {current}. "
+                        f"{where}")
+    except (OSError, ValueError) as e:
+        return f"allowedDirectories has a path that cannot be resolved: {e}"
+    return None
+
+
 def _set_config_refusal(key: str, value) -> str | None:
     """Why sassy_set_config may not write `value` to `key`, else None."""
     if key.startswith(_SESSION_LOCKED_PREFIXES) or key in _SESSION_LOCKED_KEYS:
@@ -304,6 +338,10 @@ def _set_config_refusal(key: str, value) -> str | None:
             f"{' of strings' if isinstance(default, list) else ''}, "
             f"got {type(value).__name__}"
         )
+    if key == "allowedDirectories":
+        why = _allowed_dirs_refusal(_config.get(key) or [], value)
+        if why:
+            return why
     if key == "blockedCommands":
         current = _config.get(key) or []
         missing = [c for c in current if c not in value]
@@ -348,9 +386,10 @@ def register(server):
         """Set a runtime config value.
 
         Supported keys: defaultShell, fileReadLineLimit,
-        fileWriteLineLimit, allowedDirectories, blockedCommands (entries
-        can be added, never removed), and the desktop.* / browser.* keys
-        other than browser.allowPrivate.
+        fileWriteLineLimit, allowedDirectories (can be narrowed, never
+        widened or emptied), blockedCommands (entries can be added, never
+        removed), and the desktop.* / browser.* keys other than
+        browser.allowPrivate.
         value: JSON-encoded value (e.g. '"powershell"', '1000', '[]')
 
         Keys that decide what this session is allowed to do
@@ -396,23 +435,28 @@ def register(server):
                           bypass  — allow all except protected paths
                           ""      — clear the override; derive from the legacy
                                     interceptor.destructiveAction setting
-                        Switching to bypass is privilege escalation: it
-                        disables the destructive-pattern gating for shell
-                        and file tools (only protected paths stay blocked),
-                        so it requires confirm='YES' (exact, case-sensitive).
+                        Any change that loosens the gating (strict ->
+                        confirm -> sandbox -> bypass is least to most
+                        permissive) requires confirm='YES' (exact,
+                        case-sensitive). Moving toward strict does not.
           add_root      add path= to permission.sandboxRoots (the jail);
                         widens the sandbox, so requires confirm='YES'
           remove_root   remove path= from permission.sandboxRoots (shrinks
-                        the jail; no confirmation needed)
+                        the jail; no confirmation needed unless it is the
+                        last root, because the jail then falls back to the
+                        server's working directory)
           add_rule      append rule= (JSON: {"action","tool","path","command"})
                         to permission.rules; first match wins, evaluated before
-                        the mode default. Rules can allow destructive tools,
-                        so this requires confirm='YES'
+                        the mode default. allow and ask rules can let
+                        destructive tools through, so they require
+                        confirm='YES'; a deny rule does not
           clear_rules   remove all rules; requires confirm='YES'
         """
         from sassymcp import policy
 
         _PRIVILEGE_ACTIONS = ("add_root", "add_rule", "clear_rules")
+        # Least to most permissive. A move to a higher rank loosens.
+        _MODE_RANK = {"strict": 0, "confirm": 1, "sandbox": 2, "bypass": 3}
 
         def _status() -> dict:
             return {
@@ -436,7 +480,14 @@ def register(server):
         # Privilege mutations (audit C F1 parity with set_mode=bypass): adding
         # a sandbox root widens the jail, and adding/clearing rules can
         # silently allow destructive tools — all require explicit consent.
-        if action in _PRIVILEGE_ACTIONS and confirm != "YES":
+        _is_deny_rule = False
+        if action == "add_rule":
+            try:
+                _r = json.loads(rule)
+                _is_deny_rule = isinstance(_r, dict) and str(_r.get("action", "")).lower() == "deny"
+            except (json.JSONDecodeError, TypeError):
+                pass
+        if action in _PRIVILEGE_ACTIONS and confirm != "YES" and not _is_deny_rule:
             return (
                 f"Refused: '{action}' is a privilege mutation of the permission "
                 "engine. add_root widens the sandbox jail, and add_rule/"
@@ -459,6 +510,21 @@ def register(server):
                     "destructive operations without further checks. Re-run "
                     "with confirm='YES' to acknowledge this risk."
                 )
+            # Any other move away from strict loosens the gating too.
+            now = policy.current_mode()
+            if m:
+                target = m
+            else:
+                legacy = str(get("interceptor.destructiveAction", "block") or "block")
+                target = "confirm" if legacy.strip().lower() == "confirm" else "strict"
+            if (_MODE_RANK.get(target, 0) > _MODE_RANK.get(now, 0)
+                    and confirm != "YES"):
+                return (
+                    f"Refused: changing the mode from '{now}' to '{target}' "
+                    "loosens the gating of shell and file tools, so it "
+                    "requires confirm='YES' (exact, case-sensitive). Moving "
+                    "toward 'strict' needs no confirmation."
+                )
             set_val("permission.mode", m)
             return json.dumps({"set": "permission.mode", "value": m or "(cleared)",
                                "effective_mode": policy.current_mode()}, indent=2)
@@ -471,7 +537,15 @@ def register(server):
                 if path not in roots:
                     roots.append(path)
             else:
+                had = bool(roots)
                 roots = [r for r in roots if r != path]
+                if had and not roots and confirm != "YES":
+                    return (
+                        "Refused: removing the last sandbox root makes the "
+                        "sandbox fall back to the server's working directory, "
+                        "which can be a wider area. Re-run with confirm='YES' "
+                        "to acknowledge this."
+                    )
             set_val("permission.sandboxRoots", roots)
             return json.dumps({"sandboxRoots": roots,
                                "resolved": [str(r) for r in policy.sandbox_roots()]}, indent=2)
