@@ -25,7 +25,9 @@ import io
 import logging
 import os
 import re
+import json
 import socket
+import stat
 import struct
 import threading
 import time
@@ -114,6 +116,11 @@ GOLDEN = {
     "cmd.ForemanQuery": {"aspect": "health"},
     "cmd.ForemanModify": {"target": "theme.dark_mode", "action": "Configure",
                           "params": {"value": "true"}, "source": "sassymcp"},
+    "cmd.HelloChallenge": {"client_name": "SassyMCP", "protocol_version": 4,
+                           "client_nonce": bytes(range(100, 132)), "capabilities": ["navigation-result"]},
+    "cmd.HelloProof": {"proof": b"\x07" * 32, "client_key": b"\x09" * 32},
+    "cmd.HelloProof.nokey": {"proof": b"\x07" * 32, "client_key": None},
+    "cmd.Enveloped": {"id": 5, "command": ("Ping", {"seq": 9})},
 
     "resp.Welcome": {"server_name": "Sassy Browser v0.17.0", "protocol_version": 4,
                      "capabilities": ["navigation", "tabs"]},
@@ -183,6 +190,14 @@ GOLDEN = {
                            "changes_this_session": 3, "denied": 0, "theme_name": "nova", "dark_mode": True},
     "resp.ForemanQueryResult": {"aspect": "health", "data": '{"health":95}'},
     "resp.ForemanModifyResult": {"approved": False, "reason": "policy", "applied": False},
+    "resp.Error.TooManyClients": _err("TooManyClients", "full"),
+    "resp.Challenge": {"server_name": "Sassy Browser", "protocol_version": 4, "server_nonce": bytes(range(32)),
+                       "instance": bytes(range(200, 216)), "server_proof": b"\x03" * 32},
+    "resp.Enveloped": {"id": 5, "response": ("Pong", {"seq": 9})},
+    "resp.NavigationResult": {"url": "u", "title": "t", "status_code": None, "load_time_ms": 12,
+                              "timed_out": False},
+    "resp.NavigationResult.full": {"url": "u", "title": "t", "status_code": 404, "load_time_ms": None,
+                                   "timed_out": True},
 }
 
 
@@ -204,7 +219,7 @@ def test_golden_covers_every_variant_of_both_enums():
     seen = {tuple(label.split(".")[:2]) for label in GOLDEN}
     assert {n for k, n in seen if k == "cmd"} == set(w.McpCommand.index)
     assert {n for k, n in seen if k == "resp"} == set(w.McpResponse.index)
-    assert len(w.McpCommand.variants) == 42
+    assert len(w.McpCommand.variants) == 45
     assert {label.split(".")[2] for label in GOLDEN if label.startswith("resp.Error.")} == set(w.ErrorCode.index)
 
 
@@ -366,7 +381,7 @@ def test_python_vocabulary_equals_the_rust_enums_in_order():
     assert sorted(rust) == sorted(python), "a wire type was added or removed in mcp_protocol.rs"
     for name in rust:
         assert python[name] == rust[name], f"{name} differs from src/mcp_protocol.rs"
-    assert len(rust["McpCommand"]) == 42
+    assert len(rust["McpCommand"]) == 45
 
 
 @needs_source
@@ -621,6 +636,11 @@ class MockBrowser:
         self.refuse: dict[str, tuple[str, str]] = {}
         self.refuse_all: tuple[str, str] | None = None
         self.bad_accept = False
+        self.challenges: list[dict] = []
+        self.keys: list[bytes | None] = []     # client keys as the browser unmasks them
+        self.features: list[str] = []          # what a challenge client is granted
+        self.knows_challenge = False           # an older browser until a test says otherwise
+        self.forge: dict = {}                  # fields to falsify in Challenge
         self.screenshot = (_jpeg(320, 200), 320, 200)
         self.text = "Example Domain\nThis domain is for use in illustrative examples."
         threading.Thread(target=self._accept, daemon=True).start()
@@ -705,8 +725,13 @@ class MockBrowser:
             conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                          b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
             name, hello = w.decode(w.McpCommand, self._message(conn))
-            assert name == "Hello"
-            self.hellos.append(hello)
+            if name == "HelloChallenge":
+                if not self._challenge(conn, hello):
+                    return
+                hello = {**hello, "auth_token": self.token}  # proved
+            else:
+                assert name == "Hello"
+                self.hellos.append(hello)
             if hello["protocol_version"] != self.version:
                 self._send(conn, "Error", code="VersionMismatch",
                            message=f"version mismatch: server={self.version}, "
@@ -716,7 +741,7 @@ class MockBrowser:
                 self._send(conn, "Error", code="PermissionDenied", message="authentication failed")
                 return
             self._send(conn, "Welcome", server_name="Sassy Browser v0.17.0",
-                       protocol_version=self.version, capabilities=["navigation", "reading", "tabs"])
+                       protocol_version=self.version, capabilities=["navigation", "reading", "tabs", *self.features])
             while True:
                 name, fields = w.decode(w.McpCommand, self._message(conn))
                 self.commands.append((name, fields))
@@ -742,6 +767,29 @@ class MockBrowser:
         finally:
             conn.close()
 
+    def _challenge(self, conn, hello) -> bool:
+        """The browser's side of docs/mcp-wire-changes.md, written out here
+        with hmac so that a mistake in _sbwire's proofs cannot agree with itself."""
+        self.challenges.append(hello)
+        if not self.knows_challenge:
+            self._send(conn, "Error", code="InvalidCommand", message="parse error")
+            return False
+
+        def mac(*parts):
+            return hmac.new(self.token.encode(), b"".join([bytes(range(32)), hello["client_nonce"],
+                                                           self.port.to_bytes(2, "big"), *parts]), "sha256").digest()
+        self._send(conn, "Challenge", **{
+            "server_name": "Sassy Browser", "protocol_version": self.version, "server_nonce": bytes(range(32)),
+            "instance": b"i" * 16, "server_proof": mac(b"i" * 16, b"server"), **self.forge})
+        name, proof = w.decode(w.McpCommand, self._message(conn))
+        assert name == "HelloProof"
+        masked = proof["client_key"]
+        if not hmac.compare_digest(proof["proof"], mac(b"client", masked or b"")):
+            self._send(conn, "Error", code="PermissionDenied", message="authentication failed")
+            return False
+        self.keys.append(masked and bytes(a ^ b for a, b in zip(masked, mac(b"client-key"), strict=True)))
+        return True
+
     # -- behaviour --
 
     def _tab(self):
@@ -754,6 +802,10 @@ class MockBrowser:
             return "Ok", {"message": "goodbye"}
         if name == "Navigate":
             self._tab().update(url=f["url"], title="", loading=True)
+            if f["wait_for_load"] and "navigation-result" in self.features:
+                self._tab().update(title="Example Domain", loading=False)
+                return "NavigationResult", {"url": f["url"], "title": "Example Domain", "status_code": None,
+                                            "load_time_ms": 40, "timed_out": False}
             return "Ok", {"message": f"Navigating to {f['url']}"}
         if name == "NewTab":
             tab = {"id": self.next_id, "index": len(self.tabs), "title": "", "url": f["url"] or "sassy://newtab",
@@ -851,6 +903,7 @@ def tools(monkeypatch, tmp_path, browser):
                 "sbrowser.tokenFile": str(token_file), "browser.allowPrivate": False}
     monkeypatch.setattr(sb, "_cfg", lambda key, default: settings.get(key, default))
     monkeypatch.setattr(sb, "_POLL", 0.01)
+    monkeypatch.setattr(sb, "_client_key_file", lambda: tmp_path / "home" / "sbrowser_client.key")
     link = sb._Link()
     monkeypatch.setattr(sb, "_link", link)
     server = FastMCP("t-sbrowser")
@@ -949,6 +1002,143 @@ def test_token_file_missing_empty_or_garbled(tools, browser):
     assert browser.connections == 0  # nothing was dialled without a token
 
 
+# The vectors of the browser's docs/mcp-wire-changes.md.
+V_TOKEN = "5d7f0c5a4b1e4f0d9a7b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f"
+V_SERVER, V_CLIENT, V_KEY = bytes(range(32)), bytes(range(100, 132)), bytes(range(50, 82))
+
+
+def test_the_proofs_are_the_ones_the_browser_documents():
+    args = (V_TOKEN, V_SERVER, V_CLIENT, 9998)
+    assert w.server_proof(*args, bytes(range(200, 216))).hex() == (
+        "da5610657b0e223e581866e974c42ecadfd34183a56e426b0f9fe5f59b9c5afe")
+    assert w.client_proof(*args, None).hex() == "71105310681c3ebe56e128b37ba20a465c8804f5dca98ce1885d85a8861e1fb7"
+    masked = w.mask_client_key(*args, V_KEY)
+    assert masked.hex() == "d727b4331791033446288fefadb355408e4a89b87b022baf4679bde16250aca1"
+    assert w.client_proof(*args, masked).hex() == "965cb4cdf7797e4f13cf636c5c93c57941b2c1f27b2bce692fc7de2d6525591f"
+
+
+def _announce(tools, browser, **over):
+    """Turn the mock into a browser that has the challenge handshake."""
+    browser.knows_challenge = True
+    data = {"address": "127.0.0.1", "port": browser.port, "pid": 1, "instance": "69" * 16,
+            "protocol_versions": [4], "auth": ["challenge", "token"], "started": 1, **over}
+    tools["token_file"].with_name("mcp_endpoint.json").write_text(json.dumps(data))
+
+
+def test_a_browser_that_announces_itself_is_never_sent_the_token(tools, browser):
+    _announce(tools, browser)
+    tools["settings"]["sbrowser.port"] = 9998  # the default: the announced port is used instead
+    assert tools["tabs"]()["tabs"][0]["tab_id"] == 7
+    assert browser.hellos == [] and len(browser.challenges) == 1
+    assert len(browser.challenges[0]["client_nonce"]) == 32
+    key_file = sb._client_key_file()
+    assert browser.keys == [bytes.fromhex(key_file.read_text())]
+    if os.name == "posix":
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert not list(key_file.parent.glob("sbrowser_client.key.*"))
+    # A new connection proves itself anew, with the same key.
+    tools["link"].stop()
+    tools["tabs"]()
+    assert browser.keys[1] == browser.keys[0]
+    assert browser.challenges[1]["client_nonce"] != browser.challenges[0]["client_nonce"]
+
+
+def test_a_port_the_user_set_wins_over_the_announced_one(tools, browser):
+    _announce(tools, browser, port=1)
+    assert tools["tabs"]()["tabs"]
+
+
+@pytest.mark.parametrize("forge", [
+    {"server_proof": b"x" * 32}, {"server_proof": b""}, {"instance": b"other"}, {"server_nonce": b""}])
+def test_a_listener_that_cannot_prove_itself_gets_nothing_more(tools, browser, forge, caplog):
+    caplog.set_level(logging.DEBUG)
+    _announce(tools, browser)
+    browser.forge = forge
+    with pytest.raises(sb.SBrowserError, match="could not prove .*token was not sent") as e:
+        tools["tabs"]()
+    assert browser.keys == [] and browser.hellos == [] and browser.commands == []
+    assert TOKEN not in str(e.value) and TOKEN not in caplog.text
+    assert not sb._client_key_file().exists()
+
+
+def test_a_token_from_another_profile_is_noticed_before_anything_is_shown(tools, browser):
+    _announce(tools, browser)
+    tools["token_file"].write_text("f" * 64)
+    with pytest.raises(sb.SBrowserError, match="another profile"):
+        tools["tabs"]()
+    assert browser.keys == []
+
+
+@pytest.mark.parametrize("content", ["", "{", "[]", '{"port": "9998"}', '{"port": 0}', '{"port": true}',
+                                     '{"port": 70000}', '{"auth": ["token"]}'])
+def test_a_garbled_endpoint_file_still_rules_out_sending_the_token(tools, browser, content):
+    _announce(tools, browser)
+    tools["token_file"].with_name("mcp_endpoint.json").write_text(content)
+    assert tools["tabs"]()["tabs"]
+    assert browser.hellos == [] and len(browser.challenges) == 1
+
+
+def test_once_proved_there_is_no_way_back_to_sending_the_token(tools, browser):
+    _announce(tools, browser)
+    tools["tabs"]()
+    tools["link"].stop()
+    # The browser stopped and took its file along; something else has the port.
+    tools["token_file"].with_name("mcp_endpoint.json").unlink()
+    browser.knows_challenge = False
+    with pytest.raises(sb.SBrowserError, match="does not fall back.*older Sassy Browser, delete .*client.key"):
+        tools["tabs"]()
+    assert browser.hellos == []
+
+
+def test_an_address_elsewhere_is_only_met_with_the_challenge(tools, browser, monkeypatch):
+    tools["settings"]["sbrowser.allowRemote"] = True
+    monkeypatch.setattr(sb, "_is_loopback", lambda host: False)
+    with pytest.raises(sb.SBrowserError, match="InvalidCommand"):
+        tools["tabs"]()
+    assert browser.hellos == []
+    browser.knows_challenge = True
+    assert tools["tabs"]()["tabs"]
+
+
+def test_which_hosts_count_as_this_computer():
+    assert all(map(sb._is_loopback, ("127.0.0.1", "127.9.9.9", "::1", "[::1]", "localhost", "LOCALHOST")))
+    assert not any(map(sb._is_loopback, ("192.0.2.7", "::", "0.0.0.0", "localhost.evil.example", "")))
+
+
+def test_the_client_key_may_be_missing_but_not_read_by_tools(tools, browser, monkeypatch, tmp_path):
+    from sassymcp._paths import HOME
+    from sassymcp.modules._security import is_protected_path
+    assert is_protected_path(HOME / "sbrowser_client.key")
+    blocker = tmp_path / "a-file"
+    blocker.write_text("")
+    monkeypatch.setattr(sb, "_client_key_file", lambda: blocker / "sbrowser_client.key")
+    _announce(tools, browser)
+    assert tools["tabs"]()["tabs"]  # works, without a key to bind grants to
+    assert browser.keys == [None]
+
+
+@pytest.mark.parametrize("code", ["TooManyClients", "RateLimited"])
+def test_a_full_browser_says_so(tools, browser, code):
+    _announce(tools, browser)
+    original = browser._send
+    browser._send = lambda conn, name, **f: original(conn, "Error", code=code, message="full")
+    with pytest.raises(sb.SBrowserError, match="takes four MCP clients at a time"):
+        tools["tabs"]()
+
+
+def test_open_asks_how_the_page_went_when_the_browser_can_say(tools, browser):
+    _announce(tools, browser)
+    browser.features = ["navigation-result"]
+    out = tools["open"](PUBLIC_URL)
+    assert out["loading"] is False and out["page_said_untrusted"]["title"] == "Example Domain"
+    assert browser.sent("Navigate")[0]["wait_for_load"] is True
+    tools["open"](PUBLIC_URL, timeout_seconds=5)  # shorter than the browser's own wait
+    assert browser.sent("Navigate")[1]["wait_for_load"] is False
+    browser.refuse["Navigate"] = ("NotAvailable", "the page could not be loaded: connection refused")
+    with pytest.raises(sb.SBrowserError, match="could not be loaded: connection refused"):
+        tools["open"](PUBLIC_URL)
+
+
 def test_version_mismatch_names_both_versions(tools, browser):
     browser.version = 5
     with pytest.raises(sb.SBrowserError) as e:
@@ -1021,7 +1211,7 @@ def test_token_file_is_looked_for_where_the_browser_keeps_it(monkeypatch, tmp_pa
 def test_open_waits_for_the_page_that_navigate_does_not_wait_for(tools, browser):
     browser.loading_polls = 3
     out = tools["open"](PUBLIC_URL)
-    assert browser.sent("Navigate") == [{"url": PUBLIC_URL, "tab": None, "wait_for_load": True}]
+    assert browser.sent("Navigate") == [{"url": PUBLIC_URL, "tab": None, "wait_for_load": False}]
     assert len(browser.sent("ListTabs")) == 4  # three "loading", then done
     assert out["opened"] == PUBLIC_URL and out["loading"] is False and out["tab_id"] == 7
     assert out["page_said_untrusted"] == {"url": PUBLIC_URL, "title": "Example Domain"}
@@ -1444,6 +1634,7 @@ def standin(monkeypatch, tmp_path):
                     "sbrowser.tokenFile": str(token_file), "browser.allowPrivate": False}
         monkeypatch.setattr(sb, "_cfg", lambda key, default: settings.get(key, default))
         monkeypatch.setattr(sb, "_POLL", 0.01)
+        monkeypatch.setattr(sb, "_client_key_file", lambda: tmp_path / "home" / "sbrowser_client.key")
         link = sb._Link()
         monkeypatch.setattr(sb, "_link", link)
         server = FastMCP("t-sbrowser-standin")

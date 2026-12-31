@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import ipaddress
 import os
 import select
@@ -310,7 +311,8 @@ CookieAction = Enum("CookieAction", V("Get"), V("Set"), V("Delete"), V("List"))
 ForemanActionWire = Enum("ForemanActionWire", V("Enable"), V("Disable"), V("Configure"), V("Query"))
 ErrorCode = Enum(
     "ErrorCode", V("Unknown"), V("InvalidCommand"), V("PermissionDenied"), V("NotFound"),
-    V("Timeout"), V("VersionMismatch"), V("InternalError"), V("RateLimited"), V("NotAvailable"))
+    V("Timeout"), V("VersionMismatch"), V("InternalError"), V("RateLimited"), V("NotAvailable"),
+    V("TooManyClients"))
 NotificationType = Enum("NotificationType", V("DetectionAlert"))
 
 ElementBounds = Struct("ElementBounds", x=F32, y=F32, width=F32, height=F32)
@@ -328,6 +330,7 @@ DetectionAlertWire = Struct(
 TabInfo = Struct("TabInfo", id=U64, index=USIZE, title=STR, url=STR, loading=BOOL, trust_level=U8)
 CookieWire = Struct("CookieWire", domain=STR, name=STR, value=STR, secure=BOOL, http_only=BOOL)
 
+_CommandAgain = Named("Box<McpCommand>")
 McpCommand = Enum(
     "McpCommand",
     # Session
@@ -384,8 +387,14 @@ McpCommand = Enum(
     V("GetForemanStatus"),
     V("ForemanQuery", aspect=STR),
     V("ForemanModify", target=STR, action=ForemanActionWire, params=Map(STR, STR), source=STR),
+    # The handshake that proves the token without sending it, and numbered commands
+    V("HelloChallenge", client_name=STR, protocol_version=U32, client_nonce=BYTES, capabilities=Vec(STR)),
+    V("HelloProof", proof=BYTES, client_key=Opt(BYTES)),
+    V("Enveloped", id=U64, command=_CommandAgain),
 )
+_CommandAgain.inner = McpCommand
 
+_ResponseAgain = Named("Box<McpResponse>")
 McpResponse = Enum(
     "McpResponse",
     V("Welcome", server_name=STR, protocol_version=U32, capabilities=Vec(STR)),
@@ -423,7 +432,35 @@ McpResponse = Enum(
       theme_name=STR, dark_mode=BOOL),
     V("ForemanQueryResult", aspect=STR, data=STR),
     V("ForemanModifyResult", approved=BOOL, reason=STR, applied=BOOL),
+    V("Challenge", server_name=STR, protocol_version=U32, server_nonce=BYTES, instance=BYTES,
+      server_proof=BYTES),
+    V("Enveloped", id=U64, response=_ResponseAgain),
+    V("NavigationResult", url=STR, title=STR, status_code=Opt(U16), load_time_ms=Opt(U64),
+      timed_out=BOOL),
 )
+_ResponseAgain.inner = McpResponse
+
+# ── Proofs of the challenge handshake: src/mcp_handshake.rs ──────────────────
+
+def _mac(token: str, server_nonce: bytes, client_nonce: bytes, port: int, *rest: bytes) -> bytes:
+    return hmac.new(token.encode(), b"".join((server_nonce, client_nonce, struct.pack(">H", port), *rest)),
+                    hashlib.sha256).digest()
+
+
+def server_proof(token: str, server_nonce: bytes, client_nonce: bytes, port: int, instance: bytes) -> bytes:
+    """What only a listener that knows the token, on the port dialled, can say."""
+    return _mac(token, server_nonce, client_nonce, port, instance, b"server")
+
+
+def client_proof(token: str, server_nonce: bytes, client_nonce: bytes, port: int,
+                 masked_key: bytes | None) -> bytes:
+    return _mac(token, server_nonce, client_nonce, port, b"client", masked_key or b"")
+
+
+def mask_client_key(token: str, server_nonce: bytes, client_nonce: bytes, port: int, key: bytes) -> bytes:
+    pad = _mac(token, server_nonce, client_nonce, port, b"client-key")
+    return bytes(a ^ b for a, b in zip(key, pad, strict=True))
+
 
 # Every enum and struct above, for the test that compares them with the Rust.
 SCHEMA = (McpCommand, McpResponse, MouseButton, ClickTarget, FormValue, ImageFormat, CookieAction,
@@ -488,8 +525,8 @@ def loopback_addresses(host: str, port: int) -> list[tuple[int, tuple]]:
     for family, _type, _proto, _name, sockaddr in infos:
         if not ipaddress.ip_address(sockaddr[0].split("%")[0]).is_loopback:
             raise WireError(
-                f"{host!r} is {sockaddr[0]}, which is not this computer. The token would cross "
-                "the network unencrypted, so the connection was not made.")
+                f"{host!r} is {sockaddr[0]}, which is not this computer. The connection would cross "
+                "the network unencrypted, so it was not made.")
         if (family, sockaddr) not in found:
             found.append((family, sockaddr))
     if not found:

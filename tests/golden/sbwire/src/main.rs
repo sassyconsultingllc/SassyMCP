@@ -109,6 +109,10 @@ fn main() {
     show("cmd.GetForemanStatus", &C::GetForemanStatus);
     show("cmd.ForemanQuery", &C::ForemanQuery { aspect: "health".into() });
     show("cmd.ForemanModify", &C::ForemanModify { target: "theme.dark_mode".into(), action: ForemanActionWire::Configure, params: one("value", "true"), source: "sassymcp".into() });
+    show("cmd.HelloChallenge", &C::HelloChallenge { client_name: "SassyMCP".into(), protocol_version: 4, client_nonce: (100u8..132).collect(), capabilities: vec!["navigation-result".into()] });
+    show("cmd.HelloProof", &C::HelloProof { proof: vec![7; 32], client_key: Some(vec![9; 32]) });
+    show("cmd.HelloProof.nokey", &C::HelloProof { proof: vec![7; 32], client_key: None });
+    show("cmd.Enveloped", &C::Enveloped { id: 5, command: Box::new(C::Ping { seq: 9 }) });
 
     use McpResponse as R;
     show("resp.Welcome", &R::Welcome { server_name: "Sassy Browser v0.17.0".into(), protocol_version: 4, capabilities: vec!["navigation".into(), "tabs".into()] });
@@ -159,4 +163,9 @@ fn main() {
     show("resp.ForemanStatus", &R::ForemanStatus { name: "Sassy Browser".into(), version: "0.17.0".into(), features_on: 8, features_off: 1, viewer_count: 10, format_count: 300, health: 95, status: "Excellent".into(), changes_this_session: 3, denied: 0, theme_name: "nova".into(), dark_mode: true });
     show("resp.ForemanQueryResult", &R::ForemanQueryResult { aspect: "health".into(), data: "{\"health\":95}".into() });
     show("resp.ForemanModifyResult", &R::ForemanModifyResult { approved: false, reason: "policy".into(), applied: false });
+    show("resp.Error.TooManyClients", &R::Error { code: ErrorCode::TooManyClients, message: "full".into() });
+    show("resp.Challenge", &R::Challenge { server_name: "Sassy Browser".into(), protocol_version: 4, server_nonce: (0u8..32).collect(), instance: (200u8..216).collect(), server_proof: vec![3; 32] });
+    show("resp.Enveloped", &R::Enveloped { id: 5, response: Box::new(R::Pong { seq: 9 }) });
+    show("resp.NavigationResult", &R::NavigationResult { url: "u".into(), title: "t".into(), status_code: None, load_time_ms: Some(12), timed_out: false });
+    show("resp.NavigationResult.full", &R::NavigationResult { url: "u".into(), title: "t".into(), status_code: Some(404), load_time_ms: None, timed_out: true });
 }

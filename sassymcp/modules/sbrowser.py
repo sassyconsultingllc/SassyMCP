@@ -25,7 +25,11 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
+import hmac
 import io
+import ipaddress
+import json
 import logging
 import os
 import re
@@ -55,6 +59,7 @@ logger = logging.getLogger("sassymcp.sbrowser")
 # window, so only sassy_sbrowser_tabs action=activate does that, when asked.
 
 _CLIENT_NAME = "SassyMCP"
+_DEFAULT_PORT = 9998       # where the browser listens unless that is taken
 _TOKEN_MAX = 512           # characters; the browser writes 64
 _TREE_DEPTH = 60           # levels of the page tree asked for by default
 _TREE_DEPTH_MAX = 100      # _sbwire reads at most 128 levels
@@ -103,6 +108,13 @@ def _config_base() -> Path:
     return Path(xdg) if os.path.isabs(xdg) else Path.home() / ".config"
 
 
+def _is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return host.strip().lower() == "localhost"
+
+
 def _ours(folder: Path) -> bool:
     """A real directory that belongs to this user: the shared temp folder is
     open to every account, and a planted token file must not be picked up."""
@@ -128,8 +140,9 @@ def _token_files() -> list[Path]:
     return files
 
 
-def _read_token() -> str:
-    """The browser's shared secret. Never returned to a caller, never logged."""
+def _read_token() -> tuple[str, Path]:
+    """The browser's shared secret and the file it is in. Never returned to a
+    caller, never logged."""
     files = _token_files()
     problem = ""
     for path in files:
@@ -145,13 +158,77 @@ def _read_token() -> str:
             problem = (f"The Sassy Browser token file {path} does not hold a token. Delete it "
                        "and restart Sassy Browser, which writes a new one.")
             continue
-        return token
+        return token, path
     if problem:
         raise SBrowserError(problem)
     raise SBrowserError(
         f"No Sassy Browser token file at {files[0]}. Sassy Browser writes it the first time "
         "it starts: start the browser once as the same user as SassyMCP. If it keeps its "
         "settings elsewhere, set sbrowser.tokenFile in SassyMCP's config file.")
+
+
+# ── The safer handshake ──────────────────────────────────────────────────────
+# A browser that writes mcp_endpoint.json can be asked to prove that it holds
+# the token before anything is shown to it. The token itself is then never
+# sent. Older browsers only know Hello, which carries the token.
+
+_NAVIGATION_RESULT = "navigation-result"
+_NAVIGATION_WAIT = 30.0     # seconds after which the browser answers a waiting Navigate anyway
+_ENDPOINT_MAX = 8192        # bytes
+
+
+def _client_key_file() -> Path:
+    from sassymcp._paths import HOME
+    return HOME / "sbrowser_client.key"
+
+
+def _load_client_key() -> bytes | None:
+    try:
+        key = bytes.fromhex(_client_key_file().read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    return key if len(key) == 32 else None
+
+
+def _client_key() -> bytes | None:
+    """This SassyMCP's own 32 bytes, made once. The browser binds what the user
+    allows this client to them. None when they cannot be kept."""
+    key = _load_client_key()
+    if key is not None:
+        return key
+    path = _client_key_file()
+    scratch = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(os.urandom(32).hex() + "\n")
+        if os.name == "nt":
+            from sassymcp.auth import _lockdown_windows_acl
+            _lockdown_windows_acl(scratch)
+        os.replace(scratch, path)
+    except OSError as e:
+        logger.warning("The Sassy Browser client key could not be saved in %s: %s", path, e)
+        with contextlib.suppress(OSError):
+            scratch.unlink()
+        return None
+    return _load_client_key()  # another process may have written last
+
+
+def _endpoint_port(token_file: Path) -> tuple[bool, int | None]:
+    """Whether the browser left an endpoint file beside its token, and the port
+    in it. The file only says where to knock: who answers must prove itself."""
+    path = token_file.with_name("mcp_endpoint.json")
+    try:
+        with path.open("rb") as f:
+            data = json.loads(f.read(_ENDPOINT_MAX))
+        port = data["port"]
+    except FileNotFoundError:
+        return False, None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return True, None
+    good = isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536
+    return True, port if good else None
 
 
 # ── The connection ───────────────────────────────────────────────────────────
@@ -164,6 +241,8 @@ class _Link:
         self.ws: _sbwire.WebSocket | None = None
         self.server = ""
         self.where = ""
+        self.features: frozenset[str] = frozenset()  # granted in Welcome
+        self.token_file = Path()
         self.skipped = 0  # notifications that arrived between answers
 
     def _forget(self) -> None:
@@ -174,26 +253,38 @@ class _Link:
     def _connect(self) -> None:
         host = str(_cfg("sbrowser.host", "127.0.0.1") or "127.0.0.1")
         try:
-            port = int(_cfg("sbrowser.port", 9998))
+            port = int(_cfg("sbrowser.port", _DEFAULT_PORT))
         except (TypeError, ValueError):
             raise SBrowserError("sbrowser.port in SassyMCP's config must be a number") from None
+        token, self.token_file = _read_token()
+        local = _is_loopback(host)
+        announced, found_port = _endpoint_port(self.token_file) if local else (False, None)
+        if found_port and port == _DEFAULT_PORT:  # any other number was set by the user
+            port = found_port
+        # Once a browser here has proved itself, a listener that cannot is not
+        # believed to be an older one: it would be handed the token.
+        challenge = announced or not local or _client_key_file().exists()
         self.where = f"{host}:{port}"
-        token = _read_token()
         try:
             ws = _sbwire.WebSocket(host, port, timeout=10,
                                    allow_remote=bool(_cfg("sbrowser.allowRemote", False)))
         except _sbwire.NotListening as e:
             raise SBrowserError(
-                f"Sassy Browser is not reachable: {e}. {_HOW_TO_START} If it is running with "
-                "that on, four other MCP clients may already be connected: it takes no more.") from None
+                f"Sassy Browser is not reachable: {e}. {_HOW_TO_START}") from None
         except _sbwire.WireError as e:
             raise SBrowserError(
                 f"{e} Set sbrowser.host back to 127.0.0.1 in SassyMCP's config file.") from None
         try:
-            ws.send(_sbwire.encode_command(
-                "Hello", client_name=_CLIENT_NAME, protocol_version=_sbwire.PROTOCOL_VERSION,
-                auth_token=token))
-            name, data = _sbwire.decode_response(ws.recv(timeout=10))
+            if challenge:
+                name, data = self._prove(ws, token, port)
+            else:
+                ws.send(_sbwire.encode_command(
+                    "Hello", client_name=_CLIENT_NAME, protocol_version=_sbwire.PROTOCOL_VERSION,
+                    auth_token=token))
+                name, data = _sbwire.decode_response(ws.recv(timeout=10))
+        except SBrowserError:
+            ws.close()
+            raise
         except TimeoutError:
             ws.close()
             raise SBrowserError(
@@ -203,9 +294,10 @@ class _Link:
             ws.close()
             raise SBrowserError(
                 f"Sassy Browser at {self.where} closed the connection during the handshake. "
-                "It does that when four other MCP clients are already connected, or when it "
-                f"cannot read this client's greeting (this SassyMCP speaks protocol version "
-                f"{_sbwire.PROTOCOL_VERSION}). Close another client or update the older program.") from None
+                "Older versions do that when four other MCP clients are already connected, and "
+                "when they cannot read this client's greeting (this SassyMCP speaks protocol "
+                f"version {_sbwire.PROTOCOL_VERSION}). Close another client or update the older "
+                f"program.{self._pinned_hint(challenge)}") from None
         except _sbwire.WireError as e:
             ws.close()
             raise SBrowserError(
@@ -214,21 +306,63 @@ class _Link:
                 "of the two programs.") from None
         if name == "Error":
             ws.close()
-            raise self._handshake_refusal(data)
+            raise self._handshake_refusal(data, challenge)
         if name != "Welcome":
             ws.close()
             raise SBrowserError(f"{self.where} answered the handshake with {name}, not Welcome")
         if data["protocol_version"] != _sbwire.PROTOCOL_VERSION:
             ws.close()
             raise self._version_error(str(data["protocol_version"]))
+        self.features = frozenset(data["capabilities"])
         self.ws, self.server = ws, _clip(data["server_name"], 100)
+
+    def _prove(self, ws: _sbwire.WebSocket, token: str, port: int) -> tuple[str, Any]:
+        """The challenge handshake: the browser first, then this client. The
+        token is not sent. Returns the last answer, for _connect to judge."""
+        nonce = os.urandom(32)
+        ws.send(_sbwire.encode_command(
+            "HelloChallenge", client_name=_CLIENT_NAME, protocol_version=_sbwire.PROTOCOL_VERSION,
+            client_nonce=nonce, capabilities=[_NAVIGATION_RESULT]))
+        name, data = _sbwire.decode_response(ws.recv(timeout=10))
+        if name != "Challenge":
+            if name == "Welcome":  # let in without a proof: not the browser
+                raise self._unproven()
+            return name, data
+        theirs = data["server_nonce"]
+        expected = _sbwire.server_proof(token, theirs, nonce, port, data["instance"])
+        if len(theirs) != 32 or not hmac.compare_digest(expected, data["server_proof"]):
+            raise self._unproven()
+        if data["protocol_version"] != _sbwire.PROTOCOL_VERSION:
+            raise self._version_error(str(data["protocol_version"]))
+        key = _client_key()
+        masked = _sbwire.mask_client_key(token, theirs, nonce, port, key) if key else None
+        ws.send(_sbwire.encode_command(
+            "HelloProof", proof=_sbwire.client_proof(token, theirs, nonce, port, masked),
+            client_key=masked))
+        return _sbwire.decode_response(ws.recv(timeout=10))
+
+    def _unproven(self) -> SBrowserError:
+        return SBrowserError(
+            f"What listens on {self.where} could not prove that it knows the token in "
+            f"{self.token_file}, so the connection was closed and the token was not sent. Either "
+            "another program has that port, or the file belongs to another profile or an earlier "
+            "install: restart Sassy Browser as the same user as SassyMCP, or point "
+            "sbrowser.tokenFile in SassyMCP's config file at the right one.")
+
+    @staticmethod
+    def _pinned_hint(challenge: bool) -> str:
+        if not challenge:
+            return ""
+        return (" SassyMCP asked it to prove itself and does not fall back to sending the token. "
+                "If you went back to an older Sassy Browser, delete "
+                f"{_client_key_file()} and the mcp_endpoint.json beside its token file.")
 
     def _version_error(self, theirs: str) -> SBrowserError:
         return SBrowserError(
             f"Version mismatch: Sassy Browser speaks MCP protocol version {theirs}, this SassyMCP "
             f"speaks version {_sbwire.PROTOCOL_VERSION}. Update whichever is older; nothing was sent.")
 
-    def _handshake_refusal(self, data: dict) -> SBrowserError:
+    def _handshake_refusal(self, data: dict, challenge: bool) -> SBrowserError:
         message = _clip(data["message"])
         if data["code"] == "VersionMismatch":
             found = re.search(r"server\D{0,8}(\d+)", message)
@@ -236,12 +370,17 @@ class _Link:
         if data["code"] == "PermissionDenied":
             return SBrowserError(
                 f"Sassy Browser at {self.where} did not accept the token from "
-                f"{_token_files()[0]}. The file may belong to another profile or an earlier "
+                f"{self.token_file}. The file may belong to another profile or an earlier "
                 "install: restart Sassy Browser as the same user as SassyMCP, or point "
                 "sbrowser.tokenFile in SassyMCP's config file at the right one.")
-        return SBrowserError(f"Sassy Browser refused the connection: {data['code']}: {message}")
+        if data["code"] in ("TooManyClients", "RateLimited"):
+            return SBrowserError(
+                "Sassy Browser takes four MCP clients at a time and has them. Close one, or "
+                "disconnect one in its MCP Control Center, then call again.")
+        hint = self._pinned_hint(challenge) if data["code"] == "InvalidCommand" else ""
+        return SBrowserError(f"Sassy Browser refused the connection: {data['code']}: {message}.{hint}")
 
-    def _ready(self) -> bool:
+    def ready(self) -> bool:
         """Make sure there is a live connection with nothing unread on it.
         True when it was opened just now."""
         if self.ws is not None:
@@ -303,7 +442,7 @@ class _Link:
             "NotAvailable": " The active tab may not be a web page, or the page is still loading: "
                             "see sassy_sbrowser_tabs.",
             "RateLimited": " Wait a moment before the next call.",
-        }.get(code, "")
+        }.get(code, "") if name != "Navigate" else ""
         return SBrowserError(f"Sassy Browser refused {name} ({code}): {message}.{hint}")
 
     def command(self, name: str, /, timeout: float = 30.0, **fields: Any) -> tuple[str, Any]:
@@ -313,7 +452,7 @@ class _Link:
         except _sbwire.Malformed as e:
             raise SBrowserError(str(e)) from None
         with self.lock:
-            fresh = self._ready()
+            fresh = self.ready()
             try:
                 return self._exchange(name, frame, timeout)
             except _sbwire.Dropped as e:
@@ -394,6 +533,19 @@ def _active_tab() -> dict[str, Any] | None:
         if t["id"] == active:
             return _tab_row(t, active)
     return None
+
+
+def _navigate(url: str, timeout: float) -> None:
+    """Send the tab in front to ``url``. A browser that can say how it went is
+    asked to when there is time for its answer; _settle waits for the rest."""
+    with _link.lock:
+        _link.ready()
+        wait = _NAVIGATION_RESULT in _link.features and timeout >= _NAVIGATION_WAIT
+        if wait:
+            _link.ask("NavigationResult", "Navigate", timeout=_NAVIGATION_WAIT + 15, url=url,
+                      tab=None, wait_for_load=True)
+        else:
+            _link.ask("Ok", "Navigate", url=url, tab=None, wait_for_load=False)
 
 
 def _settle(timeout: float) -> dict[str, Any]:
@@ -520,7 +672,9 @@ def register(server) -> None:
             if new_tab:
                 _link.ask("Ok", "NewTab", url=url)
             else:
-                _link.ask("Ok", "Navigate", url=url, tab=None, wait_for_load=True)
+                started = time.monotonic()
+                _navigate(url, timeout)
+                timeout = max(0.0, timeout - (time.monotonic() - started))
             return {"opened": url, **_settle(timeout)}
 
     @server.tool()
