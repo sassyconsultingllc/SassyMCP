@@ -74,6 +74,41 @@ and the pairing/trust steps for devices (ADB authorization, iPhone
 pairing) are the trust boundary. Anything that crosses that boundary
 without them is a bug; anything inside it is configuration.
 
+## Token scopes
+
+Over HTTP, every tool call is checked against the scopes of the token that
+made it (bearer tokens from `tokens.json` and OAuth access tokens alike):
+
+| Scope | What it allows |
+|---|---|
+| `read` | Tools that only look: read files, list processes, take a screen capture for the model, read logs and settings. Any valid token may call these, whatever scopes it lists. |
+| `write` | Tools that change something: write and move files, type and click on the desktop and in the browser, change GitHub, push to a phone. |
+| `admin` | Tools that run arbitrary commands or change SassyMCP's own safety settings: `sassy_shell`, `sassy_shell_confirm`, `sassy_session_*`, `sassy_linux_exec`, `sassy_adb_shell`, `sassy_launch_exe`, `sassy_launch_app`, `sassy_kill_*`, `sassy_update_apply`, `sassy_reg_write`, `sassy_env_set`, `sassy_set_config`, the change actions of `sassy_permission` and `sassy_panel`, `sassy_setup_generate_token`, `sassy_tool_group_toggle`, `sassy_audit_clear`, `sassy_crosslink_start`, and the install actions of `sassy_setup_tools`. The list lives in one table, `ADMIN_TOOLS` in `sassymcp/_scopes.py`. |
+
+`sassy_batch` is checked once per operation inside it.
+
+Not restricted: the stdio transport (it is the local user, there is no
+token), HTTP with auth switched off, the `SASSYMCP_AUTH_TOKEN` environment
+token, and a `tokens.json` entry that has no `"scopes"` field at all.
+
+A refused call says which scope is missing and how to get it:
+`sassymcp generate-token --client-id <name> --scopes read,write,admin`
+(this replaces that client's existing token). At startup the server logs
+which tokens lack `admin`. A client that signs in through OAuth gets what it
+asked for, `read write` by default. Whoever approves the sign-in can tick
+"Give full access" on the consent page to add `admin`; the box starts
+unticked and does nothing without the approval code. To switch the check off, set
+`"auth.enforceScopes": false` in `config.json`; a session cannot change that
+key through `sassy_set_config`.
+
+Limits to keep in mind. Scopes narrow what a token can ask for; they are not
+a sandbox. A `write` token can still write files inside the allowed
+directories and send keystrokes to the desktop, and either can be turned
+into running a program by someone determined. Give `write` only to clients
+you would trust with the keyboard. Reports of a scope check that can be
+skipped (a `read` token reaching a writing tool, a non-admin token reaching
+a tool in the table) are in scope.
+
 ## What NOT to report
 
 - Missing rate limits on a default install (rate limiting is
@@ -112,6 +147,10 @@ New in 1.16.0 and relevant to anyone deploying beyond localhost:
 - Prefer `strict` or `confirm` permission modes over `bypass`; if you
   must use `bypass`, it now requires explicit confirmation in both the
   tool and the panel API.
+- Give each client the smallest token it needs: `read`, `read,write`, or
+  `read,write,admin` (see "Token scopes" above).
+- Verify a download before running it: `docs/RELEASE-PROVENANCE.md` has the
+  `cosign verify-blob` and `gh attestation verify` commands.
 - Consider `SASSYMCP_STRICT_RATE_LIMIT=1` for LAN/tunnel deployments.
 - Review the audit log (`sassy_audit_log` / `sassy_recent_tool_calls`)
   the way you'd review sudo logs — it is the record of what the model's

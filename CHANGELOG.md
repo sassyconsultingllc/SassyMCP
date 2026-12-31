@@ -37,7 +37,15 @@ facing surfaces.
   Privileged browser commands (script, local files, cookies, vault, history,
   extensions) are not exposed. New settings `sbrowser.host`, `sbrowser.port`,
   `sbrowser.tokenFile` and `sbrowser.allowRemote` cannot be changed through
-  `sassy_set_config`. Tested against a simulated browser and a Rust stand-in, not yet a live one.
+  `sassy_set_config`. Run against a live
+  Sassy Browser window on Linux.
+- **Safer handshake with Sassy Browser:** with a browser that writes
+  `mcp_endpoint.json`, SassyMCP makes it prove that it holds the token before
+  anything else, and never sends the token. Once a browser has done so,
+  SassyMCP does not fall back to sending it. The browser's port is read from
+  that file while `sbrowser.port` is at its default. SassyMCP keeps its own
+  key for this in `sbrowser_client.key`, which file tools cannot open.
+  An address that is not this computer needs this handshake.
 
 ### Security
 
@@ -72,6 +80,58 @@ facing surfaces.
 
 ### Changed
 
+**Upgrading: read these four before you update.**
+
+- **Token scopes are now enforced (HTTP only).** A token needs `write` for
+  tools that change things and `admin` for `sassy_shell`, sessions,
+  `sassy_linux_exec`, `sassy_launch_exe`, process kill, registry and
+  environment writes, updates and SassyMCP's own settings and tokens.
+  *A token created with `read,write` (the default of
+  `sassy_setup_generate_token`) can no longer run shell commands.* The
+  refusal names the missing scope, and the server logs the affected tokens
+  at startup. To restore access: `sassymcp generate-token --client-id <name>
+  --scopes read,write,admin` (replaces that client's token), or set
+  `"auth.enforceScopes": false` in `config.json`. Not affected: stdio, the
+  `SASSYMCP_AUTH_TOKEN` env token, the bootstrap `default` token, and
+  `tokens.json` entries with no `scopes` field. OAuth clients get
+  `read write` unless they register for `admin`; the consent page says what
+  each permission allows and has a "Give full access" box, off by default,
+  for your own clients. *An OAuth client that needs shell must sign in again
+  after the upgrade, with that box ticked.* See SECURITY.md, "Token scopes".
+- **`sassy_permission` asks for `confirm='YES'` on every loosening change:**
+  any mode change away from strict (strict, confirm, sandbox, bypass is
+  least to most permissive), allow and ask rules, and removing the last
+  sandbox root. Deny rules and moves toward strict need none.
+- **`sassy_set_config("allowedDirectories", ...)` can only narrow the
+  list.** Emptying it or adding a directory outside it is refused; do that
+  in the Control Panel or `config.json`.
+- **`sftp -b` is refused** by the ssh option guard (a batch file can run
+  local commands with `!`). `sudo -u x GIT_SSH=... git` and the same after
+  `doas` or `env` options are now caught.
+
+Also changed:
+
+- **Releases are signed.** `SHA256SUMS` now covers every release file
+  (the wheel and sdist included) and is signed with Sigstore by the release
+  workflow; each file also has a GitHub build provenance attestation.
+  `sassy_update_apply` checks the signature when the optional `sigstore`
+  package is installed and otherwise reports `signature: not verified
+  (reason)`. PyPI uploads the same files that were signed, and only after
+  the tests and every build pass. Commands: docs/RELEASE-PROVENANCE.md.
+- **OAuth proxy Worker (`sassymcp-oauth`):** `PRE_AUTH_SECRET` must be at
+  least 24 characters or every route answers 500. Wrong-secret attempts back
+  off per address and lock out; registrations are capped per address;
+  unapproved clients expire in a day; refresh tokens end 90 days after the
+  first sign-in; `/revoke` is available; changing the secret revokes every
+  token. *Deploying this version signs every connected client out once.*
+- **Billing Worker (`sassymcp-billing`):** a repeated or replayed webhook
+  can no longer undo a later revocation; `inactive` keys are no longer
+  treated as revoked; a full refund revokes the keys of that order
+  (subscribe the webhook to `license_key_created`); partial refunds do not.
+- One version everywhere: `scripts/stamp_version.py` copies the version from
+  `sassymcp/__init__.py` into `server.json`, the MCPB manifest, the VS Code
+  extension, `installer.wxs` and the README, and a test fails when they
+  differ.
 - `sassy_zip` and `sassy_tar` refuse credential folders (they used to warn).
 - `sassy_env_set` refuses `SSH_*`, `PATH`, `LD_*`, `PYTHON*` and
   `SASSYMCP_*`.

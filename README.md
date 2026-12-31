@@ -9,7 +9,7 @@
 
 **310 tools | 42 modules | 19 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
 
-*Last updated: 2026-11-08 — v1.18.0 | Apache-2.0, every tool included*
+*Current version: v1.21.2 | Apache-2.0, every tool included*
 
 Compatible with Claude Desktop, Grok Desktop, Cursor, Windsurf, and any MCP client.
 
@@ -279,8 +279,12 @@ The **Control Panel** is a localhost web UI for all of the above — a live
 event log, the settings/mode editor, and a classifier + rules editor. It
 binds `127.0.0.1` only and needs the per-install token in
 `~/.sassymcp/control_panel.token`. Start it with `sassy_panel start` (or set
-`panel.enabled` / `SASSYMCP_PANEL=1` to launch it at boot), then open the
-printed `http://127.0.0.1:8765/?token=…` URL.
+`panel.enabled` / `SASSYMCP_PANEL=1` to launch it at boot), then run
+`sassy_panel url`: the server prints a sign-in link on its own console. The
+link is for one sign-in: the page takes the token from it, keeps it for that
+browser tab and removes it from the address bar. The token itself stays valid
+until you run `sassy_panel rotate`, so treat the link like a password and do
+not bookmark or share it.
 
 ## Keeping your mouse and keyboard
 
@@ -334,12 +338,15 @@ Limits to know about:
 - `sassy_sbrowser_open` refuses private and non-web addresses unless
   `browser.allowPrivate` is set, but only that first address is checked. What
   the page then loads is up to Sassy Browser's own protections.
-- The connection is refused unless the address is this computer. The token is
-  sent unencrypted, which is safe on the loopback interface and nowhere else.
+- The browser first proves that it holds the token, and the token is never sent.
+  Versions of Sassy Browser from before that handshake are sent the token,
+  only on this computer, and only until a newer one has been seen.
+- The connection is refused unless the address is this computer. What is said
+  over it is not encrypted, which is safe there and nowhere else.
 - The byte format is checked against the browser's own Rust encoder, and the
   connection against a stand-in built on the browser's WebSocket library (see
-  `tests/golden/sbwire/`). The tools have not yet been run against a live
-  Sassy Browser window.
+  `tests/golden/sbwire/`). The tools were also run against a live Sassy
+  Browser window on Linux; Windows and macOS have not been tried.
 
 **A separate desktop** (Linux). GUI tools, and every app and command SassyMCP
 starts, get a virtual screen with its own pointer, keyboard and clipboard.
@@ -371,12 +378,12 @@ Firefox, needs a second profile there while it is open on your own desktop.
 | `browser.allowPrivate` | `false` | Allow localhost and LAN pages |
 | `browser.idleMinutes` | `15` | Close when unused; `0` never |
 | `sbrowser.host` | `127.0.0.1` | Where Sassy Browser listens |
-| `sbrowser.port` | `9998` | Its MCP port |
+| `sbrowser.port` | `9998` | Its MCP port. At the default, the port the browser wrote down is used |
 | `sbrowser.tokenFile` | detect | Path of the browser's `mcp_token.txt` |
-| `sbrowser.allowRemote` | `false` | Allow an address that is not this computer; the token then crosses the network unencrypted |
+| `sbrowser.allowRemote` | `false` | Allow an address that is not this computer. The token is not sent, but everything else crosses the network unencrypted |
 
 The four `sbrowser.*` settings cannot be changed with `sassy_set_config`: a
-session that could repoint them could send the token to another listener.
+session that could repoint them could connect you to another listener.
 Change them in `config.json`.
 
 ## Tool profiles
@@ -431,9 +438,28 @@ Each step is independent and skippable. Just tell the AI "set up SassyMCP" or "l
 | 3 | **SSH / Linux** | `sassy_setup_ssh action="check"` → `action="save" host=... user=... password=...` → `action="test"` | Locates `plink`, stores creds in process env, runs an `echo` round-trip to verify. |
 | 4 | **Optional tools** | `sassy_setup_check_tools` | Scans for `nmap`, `tesseract`, `adb`, `scrcpy`, `plink`, Chrome; reports install URLs for what's missing. |
 | ✓ | **Status check** | `sassy_setup_status` | Shows what's configured, what's still missing, and the action_required hint. Run this any time. |
-| ⚙️ | **Auth tokens** | `sassy_setup_generate_token client_id="claude-desktop"` | Generates a 32-byte URL-safe token for HTTP/tunnel mode and writes `~/.sassymcp/tokens.json`. |
+| ⚙️ | **Auth tokens** | `sassy_setup_generate_token client_id="claude-desktop"` | Generates a 32-byte URL-safe token for HTTP/tunnel mode and writes `~/.sassymcp/tokens.json`. Default scopes are `read,write`, which cannot run shell commands; add `scopes="read,write,admin"` for that. |
 
 Skip any step with `action="skip"` (where supported) — config records the skip so the AI doesn't re-prompt.
+
+#### Token scopes
+
+Over HTTP, each token can do only what its scopes allow. stdio is the local
+user and is not restricted.
+
+| Scope | Allows |
+|---|---|
+| `read` | Tools that only look (files, screen, processes, logs). Any valid token can call these. |
+| `write` | Tools that change things: files, desktop and browser input, GitHub, devices. |
+| `admin` | Shell and sessions (`sassy_shell`, `sassy_session_*`, `sassy_linux_exec`, `sassy_launch_exe`), process kill, updates, registry and environment writes, and SassyMCP's own settings, permissions and tokens. |
+
+`sassymcp generate-token` (the command line) makes a token with all three.
+`sassy_setup_generate_token` (the tool) defaults to `read,write`. If a call is
+refused for a missing scope, the message names the scope and the command to
+run. For a client that signs in through OAuth, tick "Give full access" on the
+approval page to let it use shell. The env token `SASSYMCP_AUTH_TOKEN` and `tokens.json` entries with no
+`scopes` field have full access. `"auth.enforceScopes": false` in
+`config.json` switches the check off. Details: [SECURITY.md](SECURITY.md#token-scopes).
 
 ### The persona questionnaire
 
@@ -745,7 +771,7 @@ Each instance gets its own:
 
 - `persona.md` — different profiles per session
 - `config.json` — different runtime config (allowed dirs, blocked commands, etc.)
-- `tokens.json` — different scoped auth tokens
+- `tokens.json` — different auth tokens, each with its own scopes (`read`, `write`, `admin`)
 - `license.json` — separate license activation
 - `audit.log` / `audit.jsonl` — no interleaved writes
 - `crosslink.db` — separate cross-session message queues
