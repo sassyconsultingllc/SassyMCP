@@ -27,6 +27,32 @@
 //
 // KV (binding BILLING_KV):
 //   revoke:<sha256hex> — JSON { status, reason, revoked_at, license_key_id }
+//   last:<sha256hex>   — JSON { ts, action, event }: the newest event applied
+//                        to that key. An event with an older timestamp is
+//                        ignored, so a replayed order_created cannot undo a
+//                        later revocation.
+//   order:<order_id>   — JSON [sha256hex, ...]: the keys an order created,
+//                        learned from license key events. Order and
+//                        subscription payloads carry no key string.
+//   evt:<sha256hex>    — a webhook body already handled (7 days)
+//
+// Payload shapes, as documented by Lemon Squeezy (read 2026-12-31):
+//   request, headers, retries (3 attempts: +5s, +25s), meta.event_name:
+//     https://docs.lemonsqueezy.com/help/webhooks/webhook-requests
+//   which object each event sends:
+//     https://docs.lemonsqueezy.com/help/webhooks/event-types
+//   license key object (license_key_created / license_key_updated):
+//     key, order_id, disabled, status inactive|active|expired|disabled,
+//     updated_at  https://docs.lemonsqueezy.com/api/license-keys
+//   order object (order_created / order_refunded): id, status
+//     pending|failed|paid|refunded|partial_refund|fraudulent, refunded
+//     (true only when fully refunded), refunded_at, updated_at; no key
+//     https://docs.lemonsqueezy.com/api/orders/the-order-object
+//   subscription object (subscription_expired): order_id, status, updated_at;
+//     no key  https://docs.lemonsqueezy.com/api/subscriptions/the-subscription-object
+// The documented payload has no delivery id and no sent-at time, so
+// duplicates are recognised by the hash of the body and ordering uses the
+// object's own updated_at.
 //
 // Public surface:
 //   GET  /                              — health check
@@ -35,6 +61,11 @@
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 const CACHE_HEADERS = { "Cache-Control": "public, max-age=60" };
+
+const MAX_BODY_BYTES = 128 * 1024;        // real payloads are a few KB
+const DEDUPE_TTL_S = 7 * 24 * 3600;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000; // a later timestamp is read as "now"
+const MAX_KEYS_PER_ORDER = 50;
 
 function jsonResponse(obj, status = 200, extra = {}) {
     return new Response(JSON.stringify(obj), {
@@ -93,13 +124,19 @@ function timingSafeEqualHex(a, b) {
 function classifyEvent(event, env) {
     const name = event?.meta?.event_name;
     if (!name) return "ignore";
+    const a = event?.data?.attributes || {};
 
     if (name === "license_key_updated") {
-        const status = event?.data?.attributes?.status;
-        // LS license statuses: active | inactive | expired | disabled
-        if (status === "active") return "unrevoke";
-        if (status) return "revoke";
+        // Statuses: inactive | active | expired | disabled. "inactive" is a
+        // good key with no activation at the moment, not a revoked one.
+        if (a.disabled === true || a.disabled === 1) return "revoke";
+        if (a.status === "disabled" || a.status === "expired") return "revoke";
+        if (a.status === "active" || a.status === "inactive") return "unrevoke";
         return "ignore";
+    }
+    if (name === "order_refunded") {
+        // Sent for partial refunds too; `refunded` is true only for a full one.
+        if (a.refunded !== true && a.status !== "refunded") return "ignore";
     }
 
     const revokeSet = new Set((env.REVOKE_EVENTS || "").split(",").map((s) => s.trim()).filter(Boolean));
@@ -133,6 +170,36 @@ function extractLicenseKeyId(event) {
     return null;
 }
 
+// The order an event belongs to: the object itself for order events, the
+// order_id attribute for license keys and subscriptions.
+function extractOrderId(event) {
+    const d = event?.data || {};
+    const id = d.type === "orders" ? d.id : d.attributes?.order_id;
+    return id === undefined || id === null || id === "" ? null : String(id);
+}
+
+// When the object last changed, in ms. null when the payload has no
+// usable time. A time ahead of this Worker's clock is read as now.
+function eventTime(event, now) {
+    const a = event?.data?.attributes || {};
+    const stamp = (event?.meta?.event_name === "order_refunded" && a.refunded_at)
+        || a.updated_at || a.created_at;
+    const ms = typeof stamp === "string" ? Date.parse(stamp) : NaN;
+    if (!Number.isFinite(ms)) return null;
+    return ms > now + MAX_FUTURE_SKEW_MS ? now : ms;
+}
+
+function logUnmatched(event, why) {
+    // No key, email or name: only what identifies the delivery to its owner.
+    console.warn(JSON.stringify({
+        msg: "lemonsqueezy event not applied",
+        why,
+        event: event?.meta?.event_name || "unknown",
+        data_type: event?.data?.type || null,
+        data_id: event?.data?.id ?? null,
+    }));
+}
+
 // ── Handlers ─────────────────────────────────────────────────────────
 
 async function handleWebhook(request, env, ctx) {
@@ -145,9 +212,15 @@ async function handleWebhook(request, env, ctx) {
         return errorJson("server_misconfigured", "LS_WEBHOOK_SECRET not set", 500);
     }
 
+    if (Number(request.headers.get("Content-Length") || 0) > MAX_BODY_BYTES) {
+        return errorJson("payload_too_large", `body over ${MAX_BODY_BYTES} bytes`, 413);
+    }
     // Read the raw body once for signature verification AND parsing —
     // re-reading via request.json() after request.text() throws.
     const raw = await request.text();
+    if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) {
+        return errorJson("payload_too_large", `body over ${MAX_BODY_BYTES} bytes`, 413);
+    }
     const sig = request.headers.get("X-Signature") || "";
     const expected = await hmacSha256Hex(env.LS_WEBHOOK_SECRET, raw);
     if (!timingSafeEqualHex(sig, expected)) {
@@ -161,38 +234,92 @@ async function handleWebhook(request, env, ctx) {
         return errorJson("invalid_body", "body is not JSON", 400);
     }
 
+    // A retry or a replay is the same bytes. It is marked only after the
+    // event was handled, so a delivery that failed here is retried in full.
+    const seenKey = `evt:${await sha256Hex(raw)}`;
+    const eventName = event?.meta?.event_name || "unknown";
+    if (await env.BILLING_KV.get(seenKey)) {
+        return jsonResponse({ received: true, duplicate: true, event: eventName });
+    }
+    const done = async (body) => {
+        await env.BILLING_KV.put(seenKey, "1", { expirationTtl: DEDUPE_TTL_S });
+        return jsonResponse({ received: true, event: eventName, ...body });
+    };
+
+    const now = Date.now();
     const action = classifyEvent(event, env);
     const licenseKey = extractLicenseKey(event);
     const licenseKeyId = extractLicenseKeyId(event);
-    const eventName = event?.meta?.event_name || "unknown";
+    const orderId = extractOrderId(event);
 
-    if (action === "ignore" || !licenseKey) {
-        return jsonResponse({
-            received: true,
-            action,
-            event: eventName,
-            note: action === "ignore" ? "event not in revoke/unrevoke set" : "no license_key found in payload",
-        });
+    // Which keys this event is about: the key in the payload, or the keys
+    // recorded for its order.
+    let hashes = [];
+    if (licenseKey) {
+        const hash = await sha256Hex(licenseKey);
+        hashes = [hash];
+        if (orderId) {
+            const known = (await env.BILLING_KV.get(`order:${orderId}`, "json")) || [];
+            if (!known.includes(hash) && known.length < MAX_KEYS_PER_ORDER) {
+                await env.BILLING_KV.put(`order:${orderId}`, JSON.stringify([...known, hash]));
+            }
+        }
+    } else if (orderId) {
+        const known = await env.BILLING_KV.get(`order:${orderId}`, "json");
+        if (Array.isArray(known)) hashes = known;
     }
 
-    const hash = await sha256Hex(licenseKey);
-    const kvKey = `revoke:${hash}`;
-
-    if (action === "revoke") {
-        await env.BILLING_KV.put(
-            kvKey,
-            JSON.stringify({
-                status: "revoked",
-                reason: eventName,
-                revoked_at: Date.now(),
-                license_key_id: licenseKeyId,
-            }),
-        );
-    } else if (action === "unrevoke") {
-        await env.BILLING_KV.delete(kvKey);
+    if (action === "ignore") {
+        return done({ action, note: "event does not change a license" });
+    }
+    if (hashes.length === 0) {
+        // A revocation that matches nothing is the one that must not pass
+        // silently. order_created normally arrives before its key exists.
+        if (action === "revoke") {
+            logUnmatched(event, orderId ? "no license key known for this order" : "no license key or order in payload");
+        }
+        return done({ action, matched: false, note: "no license key found for this event" });
     }
 
-    return jsonResponse({ received: true, action, event: eventName });
+    const ts = eventTime(event, now);
+    let applied = 0;
+    let stale = 0;
+    let kept = 0;
+    for (const hash of hashes) {
+        const last = await env.BILLING_KV.get(`last:${hash}`, "json");
+        if (last && (ts === null || ts < last.ts
+                || (ts === last.ts && last.action === "revoke" && action === "unrevoke"))) {
+            stale += 1; // older than what was already applied: out of order or replayed
+            continue;
+        }
+        const kvKey = `revoke:${hash}`;
+        if (action === "revoke") {
+            await env.BILLING_KV.put(
+                kvKey,
+                JSON.stringify({
+                    status: "revoked",
+                    reason: eventName,
+                    revoked_at: now,
+                    license_key_id: licenseKeyId,
+                }),
+            );
+        } else {
+            const current = await env.BILLING_KV.get(kvKey, "json");
+            if (current && current.reason === "order_refunded") {
+                // A key update (an activation, say) after a refund must not
+                // bring the license back. Delete the record by hand to undo.
+                logUnmatched(event, "license was revoked by a refund; not cleared");
+                kept += 1;
+                continue;
+            }
+            await env.BILLING_KV.delete(kvKey);
+        }
+        await env.BILLING_KV.put(`last:${hash}`, JSON.stringify({ ts: ts ?? 0, action, event: eventName }));
+        applied += 1;
+    }
+    if (stale > 0) logUnmatched(event, "older than the state already recorded");
+
+    return done({ action, matched: true, applied, stale, kept_revoked: kept });
 }
 
 async function handleCheck(request, env, hash) {

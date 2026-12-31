@@ -7,16 +7,29 @@
 // and proxies /mcp calls with the upstream bearer injected.
 //
 // Secrets (set via `wrangler secret put`):
-//   PRE_AUTH_SECRET      — pasted by user on consent screen
+//   PRE_AUTH_SECRET      — pasted by user on consent screen. At least 24
+//                          characters, or every route answers 500.
+//                          Changing it revokes every code and token.
 //   UPSTREAM_BEARER      — forwarded as the upstream Authorization header
 //
 // Vars (in wrangler.toml):
 //   UPSTREAM_URL         — your SassyMCP bridge, e.g. https://mcp.<your-domain>.tld/mcp
 //
 // KV (binding OAUTH_KV):
-//   client:<client_id>   — {client_id, client_secret?, redirect_uris[]}
-//   code:<auth_code>     — {client_id, redirect_uri, code_challenge, expires_at}
-//   token:<access_token> — {client_id, issued_at, expires_at}
+//   client:<client_id>   — {client_id, redirect_uris[]}; expires after 1 day
+//                          unless a consent is approved, then 90 days from
+//                          the last approval or token issue
+//   code:<auth_code>     — {client_id, redirect_uri, code_challenge, expires_at, kv}
+//   token:<access_token> — {client_id, issued_at, expires_at, kv, refresh}
+//   refresh:<token>      — {client_id, issued_at, chain_started, kv, access}
+//   fail:ip:<ip>, fail:global — wrong-secret counters {count, first, blocked_until}
+//   reg:ip:<ip>          — registrations from one address {count, first}
+//
+// `kv` is the key version: a hash of PRE_AUTH_SECRET. A record made under
+// another secret is refused, so rotating the secret revokes everything.
+//
+// KV has no atomic increment and is eventually consistent, so the counters
+// are best effort: parallel requests can each be counted once fewer.
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 // CORS * is required for MCP OAuth 2.1 DCR: Claude Web (and other hosted
@@ -28,6 +41,41 @@ const CORS_HEADERS = {
     "Access-Control-Allow-Headers": "Content-Type, Authorization, mcp-protocol-version",
     "Access-Control-Max-Age": "86400",
 };
+
+const MIN_SECRET_LENGTH = 24;
+const ACCESS_TTL_S = 3600;
+const REFRESH_TTL_S = 30 * 24 * 3600;        // one refresh token: 30 days
+const REFRESH_CHAIN_MAX_S = 90 * 24 * 3600;  // from first issue, however often rotated
+const CLIENT_PENDING_TTL_S = 24 * 3600;      // registered, never approved
+const CLIENT_APPROVED_TTL_S = 90 * 24 * 3600;
+const REGISTER_WINDOW_S = 3600;
+const REGISTER_MAX_PER_IP = 10;
+const MAX_REGISTER_BODY = 8192;
+const MAX_REDIRECT_URIS = 10;
+// Wrong PRE_AUTH_SECRET submissions.
+const FAIL_WINDOW_S = 3600;
+const IP_BACKOFF_MAX_S = 300;   // 1s, 2s, 4s ... after each failure
+const IP_FAIL_LIMIT = 10;       // then locked for IP_LOCK_S
+const IP_LOCK_S = 3600;
+const GLOBAL_FAIL_LIMIT = 100;  // from all addresses together
+const GLOBAL_LOCK_S = 900;
+
+const HTML_HEADERS = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+};
+// No form-action: Chrome applies it to the redirect that follows the form
+// post, which goes to the client's redirect_uri.
+function htmlHeaders(nonce) {
+    return {
+        ...HTML_HEADERS,
+        "Content-Security-Policy":
+            `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`,
+    };
+}
 
 // --- Crypto helpers ----------------------------------------------
 function b64url(bytes) {
@@ -42,6 +90,44 @@ function randomToken(n = 32) {
 async function sha256(s) {
     const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
     return b64url(buf);
+}
+
+// --- Configuration and key version -------------------------------
+function configError(env) {
+    const secret = env.PRE_AUTH_SECRET || "";
+    if (secret.length >= MIN_SECRET_LENGTH) return null;
+    return errorJson("server_error",
+        `PRE_AUTH_SECRET is ${secret ? "too short" : "not set"}: it must be at least `
+        + `${MIN_SECRET_LENGTH} characters. Set it with \`wrangler secret put PRE_AUTH_SECRET\`.`,
+        500);
+}
+async function keyVersion(env) {
+    return sha256(`sassymcp-oauth key version 1\n${env.PRE_AUTH_SECRET}`);
+}
+function clientIp(request) {
+    return request.headers.get("CF-Connecting-IP") || "unknown";
+}
+
+// --- Failure counters --------------------------------------------
+async function blockedFor(env, key, now) {
+    const rec = await env.OAUTH_KV.get(key, "json");
+    if (!rec || !(rec.blocked_until > now)) return 0;
+    return Math.ceil((rec.blocked_until - now) / 1000);
+}
+async function recordFailure(env, key, now, { limit, lockS, backoff }) {
+    let rec = await env.OAUTH_KV.get(key, "json");
+    if (!rec || now - rec.first > FAIL_WINDOW_S * 1000) {
+        rec = { count: 0, first: now, blocked_until: 0 };
+    }
+    rec.count += 1;
+    if (rec.count >= limit) {
+        rec.blocked_until = now + lockS * 1000;
+    } else if (backoff) {
+        rec.blocked_until = now + Math.min(2 ** (rec.count - 1), IP_BACKOFF_MAX_S) * 1000;
+    }
+    await env.OAUTH_KV.put(key, JSON.stringify(rec),
+        { expirationTtl: FAIL_WINDOW_S + lockS });
+    return rec;
 }
 
 // --- JSON responses ----------------------------------------------
@@ -64,6 +150,8 @@ function wellKnownAuthServer(origin) {
         authorization_endpoint: `${origin}/authorize`,
         token_endpoint: `${origin}/token`,
         registration_endpoint: `${origin}/register`,
+        revocation_endpoint: `${origin}/revoke`,
+        revocation_endpoint_auth_methods_supported: ["none"],
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
@@ -86,17 +174,27 @@ function wellKnownProtectedResource(origin) {
 async function handleRegister(request, env) {
     if (request.method !== "POST") return errorJson("invalid_request", "POST required", 405);
     let body;
-    try { body = await request.json(); }
-    catch { return errorJson("invalid_request", "Invalid JSON", 400); }
+    try {
+        const text = await request.text();
+        if (text.length > MAX_REGISTER_BODY) {
+            return errorJson("invalid_request", "Request body too large", 413);
+        }
+        body = JSON.parse(text);
+    } catch { return errorJson("invalid_request", "Invalid JSON", 400); }
+    if (!body || typeof body !== "object") return errorJson("invalid_request", "Invalid JSON", 400);
 
     const redirect_uris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
     if (redirect_uris.length === 0) {
         return errorJson("invalid_redirect_uri", "redirect_uris required", 400);
     }
+    if (redirect_uris.length > MAX_REDIRECT_URIS) {
+        return errorJson("invalid_redirect_uri", `at most ${MAX_REDIRECT_URIS} redirect_uris`, 400);
+    }
     for (const uri of redirect_uris) {
         try {
             const u = new URL(uri);
-            if (u.protocol !== "https:" && u.hostname !== "localhost" && u.hostname !== "127.0.0.1") {
+            const loopback = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+            if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
                 return errorJson("invalid_redirect_uri", `non-https redirect: ${uri}`, 400);
             }
         } catch {
@@ -104,17 +202,32 @@ async function handleRegister(request, env) {
         }
     }
 
+    // Registration is open by design (DCR), so it is capped per address.
+    const now = Date.now();
+    const regKey = `reg:ip:${clientIp(request)}`;
+    let reg = await env.OAUTH_KV.get(regKey, "json");
+    if (!reg || now - reg.first > REGISTER_WINDOW_S * 1000) reg = { count: 0, first: now };
+    if (reg.count >= REGISTER_MAX_PER_IP) {
+        const wait = Math.max(1, Math.ceil((reg.first + REGISTER_WINDOW_S * 1000 - now) / 1000));
+        return jsonResponse({ error: "too_many_requests",
+            error_description: "Too many client registrations from this address" },
+            429, { "Retry-After": String(wait) });
+    }
+    reg.count += 1;
+    await env.OAUTH_KV.put(regKey, JSON.stringify(reg), { expirationTtl: REGISTER_WINDOW_S });
+
     const client_id = `c_${randomToken(16)}`;
     const record = {
         client_id,
-        client_name: body.client_name || "unknown",
+        client_name: String(body.client_name || "unknown").slice(0, 100),
         redirect_uris,
         token_endpoint_auth_method: body.token_endpoint_auth_method || "none",
         grant_types: body.grant_types || ["authorization_code", "refresh_token"],
         response_types: body.response_types || ["code"],
-        created_at: Date.now(),
+        created_at: now,
     };
-    await env.OAUTH_KV.put(`client:${client_id}`, JSON.stringify(record));
+    await env.OAUTH_KV.put(`client:${client_id}`, JSON.stringify(record),
+        { expirationTtl: CLIENT_PENDING_TTL_S });
 
     return jsonResponse({
         client_id,
@@ -159,18 +272,37 @@ async function handleAuthorize(request, env, origin) {
     }
 
     // POST = submission of consent form
+    const now = Date.now();
+    const ipKey = `fail:ip:${clientIp(request)}`;
+    const wait = Math.max(await blockedFor(env, ipKey, now),
+                          await blockedFor(env, "fail:global", now));
+    if (wait > 0) {
+        // Locked: the submitted secret is not looked at, so a guess made
+        // during the wait learns nothing.
+        return renderConsent({ client, redirect_uri, state, code_challenge, scope, origin,
+            error: `Too many wrong attempts. Try again in ${wait} seconds.`,
+            status: 429, retryAfter: wait });
+    }
     const submitted = params.get("pre_auth_secret") || "";
     const expected = env.PRE_AUTH_SECRET || "";
-    // SHA-256 constant-time compare. Don't short-circuit on length —
-    // that's the leak the new timingSafeEqual is designed to remove.
-    // The only fast-path is "expected is empty", which is a server
-    // misconfig rather than a credential test.
-    const ok = expected.length > 0 && submitted.length > 0
+    // Both sides are hashed with SHA-256 and the digests compared over
+    // their full length, so neither content nor length is leaked.
+    const ok = expected.length >= MIN_SECRET_LENGTH && submitted.length > 0
         && await timingSafeEqual(submitted, expected);
     if (!ok) {
+        const rec = await recordFailure(env, ipKey, now,
+            { limit: IP_FAIL_LIMIT, lockS: IP_LOCK_S, backoff: true });
+        await recordFailure(env, "fail:global", now,
+            { limit: GLOBAL_FAIL_LIMIT, lockS: GLOBAL_LOCK_S, backoff: false });
+        const retryAfter = Math.ceil((rec.blocked_until - now) / 1000);
         return renderConsent({ client, redirect_uri, state, code_challenge, scope, origin,
-            error: "Incorrect pre-auth secret." });
+            error: `Incorrect pre-auth secret. Try again in ${retryAfter} seconds.`,
+            retryAfter });
     }
+    await env.OAUTH_KV.delete(ipKey);
+    // An approved client is kept; one nobody approved expires in a day.
+    await env.OAUTH_KV.put(`client:${client_id}`, JSON.stringify(client),
+        { expirationTtl: CLIENT_APPROVED_TTL_S });
 
     const code = randomToken(32);
     const codeRecord = {
@@ -178,14 +310,19 @@ async function handleAuthorize(request, env, origin) {
         redirect_uri,
         code_challenge,
         scope,
-        expires_at: Date.now() + 60_000, // 60s
+        expires_at: now + 60_000, // 60s
+        kv: await keyVersion(env),
     };
     await env.OAUTH_KV.put(`code:${code}`, JSON.stringify(codeRecord), { expirationTtl: 120 });
 
     const redirect = new URL(redirect_uri);
     redirect.searchParams.set("code", code);
     if (state) redirect.searchParams.set("state", state);
-    return Response.redirect(redirect.toString(), 302);
+    return new Response(null, {
+        status: 302,
+        headers: { "Location": redirect.toString(), "Cache-Control": "no-store",
+                   "Referrer-Policy": "no-referrer" },
+    });
 }
 
 // SHA-256 hash compare — defeats both length-leak and JIT timing leaks
@@ -215,14 +352,15 @@ async function timingSafeEqual(a, b) {
     return diff === 0;
 }
 
-function renderConsent({ client, redirect_uri, state, code_challenge, scope, origin, error }) {
+function renderConsent({ client, redirect_uri, state, code_challenge, scope, origin, error, status, retryAfter }) {
+    const nonce = randomToken(16);
     const safeClient = escapeHtml(client.client_name);
     const safeRedirect = escapeHtml(redirect_uri);
     const errorHtml = error ? `<p class="err">${escapeHtml(error)}</p>` : "";
     const body = `<!doctype html>
 <html><head><meta charset="utf-8">
 <title>Authorize ${safeClient} — SassyMCP</title>
-<style>
+<style nonce="${nonce}">
   body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b0d10; color: #e6e6e6; max-width: 520px; margin: 60px auto; padding: 0 20px; }
   h1 { font-size: 22px; margin-bottom: 4px; }
   .sub { color: #888; margin-bottom: 28px; }
@@ -255,10 +393,9 @@ function renderConsent({ client, redirect_uri, state, code_challenge, scope, ori
   <div class="meta">Redirect: <code>${safeRedirect}</code></div>
 </div>
 </body></html>`;
-    return new Response(body, {
-        status: error ? 400 : 200,
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-    });
+    const headers = htmlHeaders(nonce);
+    if (retryAfter) headers["Retry-After"] = String(retryAfter);
+    return new Response(body, { status: status || (error ? 400 : 200), headers });
 }
 
 function escapeHtml(s) {
@@ -297,6 +434,7 @@ async function exchangeAuthCode(form, env) {
     await env.OAUTH_KV.delete(`code:${code}`); // single-use
 
     if (record.expires_at < Date.now()) return errorJson("invalid_grant", "Code expired");
+    if (record.kv !== await keyVersion(env)) return errorJson("invalid_grant", "Code was revoked");
     if (record.client_id !== client_id) return errorJson("invalid_grant", "client_id mismatch");
     if (record.redirect_uri !== redirect_uri) return errorJson("invalid_grant", "redirect_uri mismatch");
 
@@ -305,7 +443,7 @@ async function exchangeAuthCode(form, env) {
         return errorJson("invalid_grant", "PKCE verifier mismatch");
     }
 
-    return await issueTokenPair(client_id, record.scope, env);
+    return await issueTokenPair(client_id, record.scope, env, Date.now());
 }
 
 async function refreshAccessToken(form, env) {
@@ -321,25 +459,68 @@ async function refreshAccessToken(form, env) {
 
     // Rotate: invalidate old refresh token, issue new pair
     await env.OAUTH_KV.delete(`refresh:${refresh_token}`);
-    return await issueTokenPair(record.client_id, record.scope, env);
+    if (record.access) await env.OAUTH_KV.delete(`token:${record.access}`);
+    if (record.kv !== await keyVersion(env)) {
+        return errorJson("invalid_grant", "refresh_token was revoked");
+    }
+    // Rotation does not extend the sign-in: it ends REFRESH_CHAIN_MAX_S
+    // after the first token of the chain was issued.
+    const chainStarted = record.chain_started || record.issued_at || 0;
+    if (Date.now() - chainStarted >= REFRESH_CHAIN_MAX_S * 1000) {
+        return errorJson("invalid_grant", "Sign-in expired; authorize again");
+    }
+    return await issueTokenPair(record.client_id, record.scope, env, chainStarted);
 }
 
-async function issueTokenPair(client_id, scope, env) {
+// POST /revoke — RFC 7009. Always 200: an unknown token is not an error.
+async function handleRevoke(request, env) {
+    if (request.method !== "POST") return errorJson("invalid_request", "POST required", 405);
+    let form;
+    try { form = await request.formData(); }
+    catch { return errorJson("invalid_request", "form body required"); }
+    const token = form.get("token");
+    if (!token || typeof token !== "string") return errorJson("invalid_request", "token required");
+    const client_id = form.get("client_id");
+    const done = new Response(null, { status: 200, headers: { ...CORS_HEADERS, "Cache-Control": "no-store" } });
+
+    // The token and the one issued with it go together.
+    for (const [kind, other] of [["token", "refresh"], ["refresh", "token"]]) {
+        const record = await env.OAUTH_KV.get(`${kind}:${token}`, "json");
+        if (!record) continue;
+        if (client_id && record.client_id !== client_id) return done;
+        await env.OAUTH_KV.delete(`${kind}:${token}`);
+        const paired = kind === "token" ? record.refresh : record.access;
+        if (paired) await env.OAUTH_KV.delete(`${other}:${paired}`);
+        return done;
+    }
+    return done;
+}
+
+async function issueTokenPair(client_id, scope, env, chainStarted) {
+    const client = await env.OAUTH_KV.get(`client:${client_id}`, "json");
+    if (!client) return errorJson("invalid_client", "Unknown or expired client_id");
+
     const access_token = randomToken(32);
     const refresh_token = randomToken(32);
-    const expiresInSec = 3600;
+    const expiresInSec = ACCESS_TTL_S;
     const now = Date.now();
+    const kv = await keyVersion(env);
+    const chainLeft = Math.floor((chainStarted + REFRESH_CHAIN_MAX_S * 1000 - now) / 1000);
 
     await env.OAUTH_KV.put(
         `token:${access_token}`,
-        JSON.stringify({ client_id, scope, issued_at: now, expires_at: now + expiresInSec * 1000 }),
+        JSON.stringify({ client_id, scope, issued_at: now, expires_at: now + expiresInSec * 1000,
+                         kv, refresh: refresh_token }),
         { expirationTtl: expiresInSec + 60 }
     );
     await env.OAUTH_KV.put(
         `refresh:${refresh_token}`,
-        JSON.stringify({ client_id, scope, issued_at: now }),
-        { expirationTtl: 30 * 24 * 3600 } // 30 days
+        JSON.stringify({ client_id, scope, issued_at: now, chain_started: chainStarted,
+                         kv, access: access_token }),
+        { expirationTtl: Math.max(60, Math.min(REFRESH_TTL_S, chainLeft)) }
     );
+    await env.OAUTH_KV.put(`client:${client_id}`, JSON.stringify(client),
+        { expirationTtl: CLIENT_APPROVED_TTL_S });
 
     return jsonResponse({
         access_token,
@@ -371,6 +552,17 @@ async function handleMcpProxy(request, env, origin) {
             headers: {
                 ...JSON_HEADERS, ...CORS_HEADERS,
                 "WWW-Authenticate": `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+            },
+        });
+    }
+    if (record.kv !== await keyVersion(env)) {
+        // Issued under a PRE_AUTH_SECRET that has since been changed.
+        await env.OAUTH_KV.delete(`token:${token}`);
+        return new Response(JSON.stringify({ error: "invalid_token", error_description: "revoked" }), {
+            status: 401,
+            headers: {
+                ...JSON_HEADERS, ...CORS_HEADERS,
+                "WWW-Authenticate": `Bearer error="invalid_token", error_description="revoked", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
             },
         });
     }
@@ -420,6 +612,10 @@ export default {
             return new Response(null, { status: 204, headers: CORS_HEADERS });
         }
 
+        // A short or missing PRE_AUTH_SECRET stops everything, loudly.
+        const misconfigured = configError(env);
+        if (misconfigured) return misconfigured;
+
         // Well-known metadata
         if (url.pathname === "/.well-known/oauth-authorization-server") {
             return wellKnownAuthServer(origin);
@@ -433,6 +629,7 @@ export default {
         if (url.pathname === "/register")   return handleRegister(request, env);
         if (url.pathname === "/authorize")  return handleAuthorize(request, env, origin);
         if (url.pathname === "/token")      return handleToken(request, env);
+        if (url.pathname === "/revoke")     return handleRevoke(request, env);
 
         // MCP proxy (both /mcp and /mcp/ and /mcp/anything)
         if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {

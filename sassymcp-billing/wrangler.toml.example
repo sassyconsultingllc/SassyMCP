@@ -15,6 +15,9 @@
 #      subscription_* events are NOT needed):
 #        order_created, order_refunded,
 #        license_key_created, license_key_updated
+#      license_key_created is required for refunds to work: an order
+#      payload has no license key in it, so the Worker remembers which
+#      keys each order created and revokes those on a full refund.
 #
 # Then deploy:  wrangler deploy
 
