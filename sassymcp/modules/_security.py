@@ -66,16 +66,30 @@ def validate_path(path: str) -> tuple[bool, str | None]:
 # ── Command Validation ───────────────────────────────────────────────
 
 # Always blocked regardless of config — these are never safe to run from an
-# MCP tool. Multi-token entries (with spaces/slashes) match as substrings;
-# single-word entries are matched with word boundaries via the regex map
-# below so PowerShell verbs like `Format-Table` / `-Format` don't trip
-# `format`, and `Restart-Service` doesn't trip `restart` (if added later).
+# MCP tool. They are matched at COMMAND POSITION of each segment of the
+# command (see _live_block_scan), not as substrings: substring matching
+# blocked `git log --pretty=format:%h`, `ruff format .`, `grep shutdown f`,
+# `adb reboot` and every `rm -rf /abs/path`, and still missed `rm -fr /`,
+# `poweroff`, `wipefs` and `Format-Volume`.
+_BLOCKED_COMMAND_WORDS = frozenset({
+    "format", "diskpart", "shutdown", "reboot", "halt", "poweroff",
+    "wipefs", "mke2fs",
+    # PowerShell
+    "format-volume", "clear-disk", "initialize-disk", "remove-partition",
+    "stop-computer", "restart-computer",
+})
+
+# Still matched as substrings of the live (quote-stripped) command: these
+# shapes are unambiguous wherever they appear.
 _HARDCODED_BLOCKS = {
-    "format", "diskpart", "cipher /w",
-    "rm -rf /", "rm -rf /*", "dd if=/dev/zero",
-    "mkfs", ":(){ :|:& };:",
-    "shutdown", "reboot", "halt", "init 0", "init 6",
+    "dd if=/dev/zero", ":(){ :|:& };:",
 }
+
+# Reported at "low" (log and run) when they appear ONLY inside a quoted
+# string, as before: `echo "rm -rf / is dangerous"`.
+_LITERAL_ONLY_NEEDLES = (
+    "cipher /w", "rm -rf /", "dd if=/dev/zero", ":(){ :|:& };:", "init 0", "init 6",
+)
 
 # Single-word entries that must match a STANDALONE token, not a substring.
 # Lower-case; matched against the lowered command. Entries containing
@@ -83,6 +97,7 @@ _HARDCODED_BLOCKS = {
 # (multi-token patterns are unambiguous and don't need boundary protection).
 _WORD_MATCH_BLOCKS: frozenset[str] = frozenset({
     "format", "diskpart", "mkfs", "shutdown", "reboot", "halt",
+    "poweroff", "wipefs",
 })
 # Compiled lookup so we can do the boundary scan once per blocked needle.
 # Boundary is "not preceded/followed by a word character" — Format-Table
@@ -266,9 +281,46 @@ _SSH_ARGV_EXEC_OPTIONS = _SSH_EXEC_OPTIONS | frozenset({
 # cluster: the client would reject them, so nothing after can matter.
 _SSH_GETOPT = {
     "ssh": ("1246afgknqstvxyACGKMNTVXY", "BDEFIJLOPQRSWbceilmopw"),
-    "scp": ("346ABCOTpqrsv", "DFJPSXcilo"),
-    "sftp": ("46ACNafpqrv", "BDFJPRSXbcilos"),
+    "scp": ("12346ABCORTdfpqrstv", "DFJMPSXcilo"),
+    "sftp": ("1246ACNafhpqrv", "BDFJPRSXbcilos"),
 }
+
+# OpenSSH's own clients: their option tables above are complete, so a flag
+# missing from them is refused rather than skipped. The wrappers and the
+# PuTTY family have other flags and keep the lenient walk.
+_SSH_STRICT_BINARIES = frozenset({"ssh", "scp", "sftp", "slogin"})
+
+# The only values accepted where a client takes "the ssh program to run"
+# (scp/sftp -S, rsync -e, GIT_SSH).
+_PLAIN_SSH_PROGRAMS = frozenset({
+    "ssh", "ssh.exe", "/usr/bin/ssh", "/bin/ssh", "/usr/local/bin/ssh",
+    "/opt/homebrew/bin/ssh",
+})
+
+# Environment variables that make a later ssh / git / rsync / any dynamic
+# binary run or load something local the gate never sees.
+_EXEC_ENV_NAMES = frozenset({
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_ASKPASS",
+    "SSH_ASKPASS", "SSH_SK_PROVIDER", "RSYNC_RSH",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+})
+# ...of which these hold an ssh command line and may be a plain `ssh ...`.
+_SSH_COMMAND_ENV_NAMES = frozenset({"GIT_SSH_COMMAND", "RSYNC_RSH", "GIT_SSH"})
+_EXEC_ENV_WORD_RE = re.compile(r"^(?:\$env:)?([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$", re.DOTALL)
+_ASSIGNMENT_CONTEXT_WORDS = frozenset({
+    "export", "env", "set", "setx", "declare", "typeset", "local", "readonly",
+    "sudo", "doas", "nohup", "command", "exec", "time",
+})
+# sudo / doas / env long options whose value is the next word.
+_CTX_LONG_VALUE_FLAGS = frozenset({
+    "--user", "--group", "--host", "--prompt", "--chdir", "--role", "--type",
+    "--other-user", "--close-from", "--chroot", "--command-timeout", "--unset",
+})
+_GIT_EXEC_CONFIG_KEYS = frozenset({"core.sshcommand", "core.gitproxy"})
+_HOME_PREFIXES = ("${HOME}", "$HOME", "%USERPROFILE%", "$env:USERPROFILE")
+_PERCENT_VAR_RE = re.compile(r"%\w+%")
+_BRACE_EXPANSION_RE = re.compile(r"\{[^{}]*,[^{}]*\}")
 
 # Environment variables naming a program/library the client runs locally.
 _SSH_ENV_EXEC_RE = re.compile(r"\b(?:SSH_ASKPASS|SSH_SK_PROVIDER)\s*=", re.IGNORECASE)
@@ -317,6 +369,8 @@ def _shell_words(command: str, backslash_escapes: bool = True) -> list[tuple[str
                 buf.append(c)
         elif c in "'\"":
             quote, quoted, in_word = c, True, True
+        elif c == "\\" and backslash_escapes and command[i + 1:i + 2] == "\n":
+            i += 1  # backslash-newline is a line continuation: it vanishes
         elif (c == "\\" and backslash_escapes) or c == "^":
             in_word = True
             if i + 1 < n:
@@ -344,8 +398,42 @@ def _ssh_family(word: str) -> str | None:
     """Return the getopt-table key for an ssh-family binary word, else None."""
     base = _ssh_basename(word)
     if base not in _SSH_BINARIES:
+        if any(ch in base for ch in "*?["):
+            # `/usr/bin/ss? -o ...`: the shell expands the glob to a binary
+            # this guard would have recognised by name.
+            import fnmatch
+            if any(fnmatch.fnmatchcase(b, base) for b in _SSH_BINARIES):
+                return "ssh"
         return None
     return base if base in _SSH_GETOPT else "ssh"
+
+
+def _has_substitution(word: str) -> bool:
+    """True when the shell rewrites `word` before the client sees it."""
+    for prefix in _HOME_PREFIXES:
+        if word[: len(prefix)].lower() == prefix.lower():
+            word = word[len(prefix):]
+            break
+    return "$" in word or "`" in word or bool(_PERCENT_VAR_RE.search(word))
+
+
+_SUBSTITUTION_HIT = (True, "ssh-exec-option:substitution", (
+    "an argument of this ssh-family command is built from a variable, "
+    "command substitution, brace expansion or @file the local shell expands "
+    "before the client parses it, so the resulting options (e.g. "
+    "ProxyCommand) are invisible to this guard. Spell the arguments literally"
+))
+
+
+def _plain_ssh_command(value: str) -> bool:
+    """True when `value` is `ssh` with only options that run nothing local."""
+    pairs = _shell_words(value)
+    words = [w for w, _q in pairs]
+    if not words or words[0] not in _PLAIN_SSH_PROGRAMS:
+        return False
+    if any(w in _SHELL_SEPARATORS for w in words):
+        return False
+    return not _walk_ssh_argv(words, 1, "ssh", False, [q for _w, q in pairs], True)[0]
 
 
 def _judge_ssh_value(
@@ -368,10 +456,19 @@ def _judge_ssh_value(
             "ssh -I loads a PKCS#11 provider library into the local process; "
             "set PKCS11Provider in ~/.ssh/config instead"
         )
-    # flag == "o": ssh splits name from value at the first '=' or whitespace.
-    raw = value.strip()
-    name = re.split(r"[=\s]", raw, maxsplit=1)[0]
-    if any(ch in name for ch in _DYNAMIC_CHARS):
+    # flag == "o": ssh skips leading whitespace and '=', accepts the keyword
+    # in double quotes, and splits it from the value at the first '=' or
+    # whitespace (readconf.c strdelim). `=ProxyCommand=x` and
+    # `"ProxyCommand" x` are both ProxyCommand.
+    raw = value.strip().lstrip("= \t")
+    if raw[:1] in ("\"", "'") and raw[0] in raw[1:]:
+        end = raw.index(raw[0], 1)
+        name = raw[1:end]
+        raw = name + " " + raw[end + 1:].lstrip("= \t")
+    else:
+        name = re.split(r"[=\s]", raw, maxsplit=1)[0]
+    name = name.strip("\"'")
+    if any(ch in name for ch in _DYNAMIC_CHARS + "{}*?[]"):
         return True, "ssh-exec-option:substitution", (
             "ssh -o option name is built from a variable or substitution the "
             "local shell expands before ssh parses it, so the resulting option "
@@ -384,8 +481,13 @@ def _judge_ssh_value(
             f"ssh option '{name}' runs or loads its value on the local machine, "
             "and that value is invisible to the command interceptor"
         )
+    if lname == "match":
+        return True, "ssh-exec-option:match", (
+            "ssh option 'Match' can carry 'exec', which runs a local command "
+            "invisible to the command interceptor"
+        )
     if lname == "include":
-        rest = raw[len(name):].lstrip(" \t=")
+        rest = raw[len(name):].lstrip(" \t=").strip("\"'")
         target = rest or following
         if not skip_paths and not _is_trusted_ssh_config(target):
             return True, "ssh-exec-option:config-file", (
@@ -397,43 +499,178 @@ def _judge_ssh_value(
 
 def _walk_ssh_argv(
     words: list[str], start: int, family: str, skip_paths: bool = False,
+    quoted: list[bool] | None = None, strict: bool = False,
 ) -> tuple[bool, str, str]:
-    """Walk one client's argv the way its getopt does."""
+    """Walk one client's argv the way its getopt does.
+
+    quoted: per-word "was quoted" flags, parallel to `words`.
+    strict: the binary is one of OpenSSH's own clients, so a flag missing
+    from its table is refused instead of ending the cluster.
+    """
     noarg, witharg = _SSH_GETOPT[family]
     j, n = start, len(words)
     seen_dest = False
+
+    judge_substitution = quoted is not None
+
+    def was_quoted(idx: int) -> bool:
+        return bool(quoted and idx < len(quoted) and quoted[idx])
+
     while j < n:
         w = words[j]
-        if w in _SHELL_SEPARATORS or w == "--":
+        if w in _SHELL_SEPARATORS:
+            break
+        if w == "--":
             break
         if w.startswith("-") and len(w) > 1:
+            if judge_substitution and not was_quoted(j) and _BRACE_EXPANSION_RE.search(w):
+                return _SUBSTITUTION_HIT
             k = 1
             while k < len(w):
                 c = w[k]
                 if c in witharg:
                     value = w[k + 1:]
+                    value_quoted = was_quoted(j)
                     if not value:
                         j += 1
                         value = words[j] if j < n else ""
+                        value_quoted = was_quoted(j)
                     following = words[j + 1] if j + 1 < n else ""
                     if c in "oFI" and (family == "ssh" or c != "I"):
                         hit = _judge_ssh_value(c, value, following, skip_paths)
                         if hit[0]:
                             return hit
+                    if family in ("scp", "sftp") and c == "D":
+                        return True, "ssh-exec-option:program", (
+                            f"{family} -D runs its value as a local program "
+                            "instead of connecting over ssh"
+                        )
+                    if family == "sftp" and c == "b":
+                        return True, "ssh-exec-option:batchfile", (
+                            "sftp -b runs a batch file, and a line starting "
+                            "with '!' in it runs a local command the command "
+                            "interceptor cannot see"
+                        )
+                    if family in ("scp", "sftp") and c == "S" and value not in _PLAIN_SSH_PROGRAMS:
+                        return True, "ssh-exec-option:program", (
+                            f"{family} -S runs '{value}' as the local program "
+                            "for the connection instead of ssh"
+                        )
+                    # An unquoted variable in a value is word-split by the
+                    # shell and can add options of its own. -F / -o are
+                    # judged above on what they name.
+                    if judge_substitution and c != "F" and not value_quoted and (
+                        _has_substitution(value) or _BRACE_EXPANSION_RE.search(value)
+                    ):
+                        return _SUBSTITUTION_HIT
                     break
                 if c not in noarg:
+                    if strict:
+                        return True, "ssh-exec-option:unknown-flag", (
+                            f"'-{c}' is not an option of this ssh client, so the "
+                            "guard cannot tell how the rest of the command line "
+                            "is parsed"
+                        )
                     break
                 k += 1
             j += 1
             continue
+        # A positional word. While the client is still parsing options, a
+        # word the shell rewrites can turn into one (`ssh $OPTS host`,
+        # `ssh $(cat f) host`, `ssh {-o,ProxyCommand=x} host`, PowerShell
+        # `ssh @splat host`).
+        still_options = family == "ssh" or not seen_dest
+        if judge_substitution and still_options:
+            first_dynamic = w[:1] in ("$", "`") or (w[:1] == "%" and _PERCENT_VAR_RE.match(w))
+            if first_dynamic or (not was_quoted(j) and (
+                _has_substitution(w) or _BRACE_EXPANSION_RE.search(w) or w[:1] == "@"
+            )):
+                return _SUBSTITUTION_HIT
         # ssh restarts getopt once after the destination (`ssh host -o X`)
         # and stops at the first non-option after that: the remote command.
-        if family == "ssh":
-            if seen_dest:
-                break
-            seen_dest = True
+        if family == "ssh" and seen_dest:
+            break
+        seen_dest = True
         j += 1
     return False, "", ""
+
+
+def _judge_rsync_argv(words: list[str], start: int) -> tuple[bool, str, str]:
+    """rsync -e / --rsh names the local program rsync runs as its transport."""
+    j, n = start, len(words)
+    while j < n:
+        w = words[j]
+        if w in _SHELL_SEPARATORS:
+            break
+        value = None
+        if w in ("-e", "--rsh"):
+            j += 1
+            value = words[j] if j < n else ""
+        elif w.startswith("--rsh="):
+            value = w[6:]
+        elif w.startswith("-") and not w.startswith("--") and "e" in w[1:]:
+            k = w.index("e", 1)
+            if not any(ch in "fBTM" for ch in w[1:k]):
+                value = w[k + 1:]
+                if not value:
+                    j += 1
+                    value = words[j] if j < n else ""
+        if value is not None and not _plain_ssh_command(value):
+            return True, "ssh-exec-option:rsync-rsh", (
+                f"rsync would run '{value}' as its local transport program; "
+                "only a plain 'ssh' with options that run nothing locally is "
+                "accepted here"
+            )
+        j += 1
+    return False, "", ""
+
+
+def _judge_git_argv(words: list[str], start: int) -> tuple[bool, str, str]:
+    """git -c core.sshCommand=... and ext:: transports run a local command."""
+    j, n = start, len(words)
+    while j < n:
+        w = words[j]
+        if w in _SHELL_SEPARATORS:
+            break
+        setting = None
+        if w == "-c" and j + 1 < n:
+            setting = words[j + 1]
+        elif w.startswith("-c") and "=" in w:
+            setting = w[2:]
+        elif w.startswith("--config-env="):
+            setting = w.split("=", 1)[1]
+        if setting is not None:
+            key = setting.split("=", 1)[0].strip().lower()
+            if key in _GIT_EXEC_CONFIG_KEYS or key.startswith("url.") and "ext::" in key:
+                return True, "ssh-exec-option:git-config", (
+                    f"git config '{key}' names a local command git runs to "
+                    "connect, invisible to the command interceptor"
+                )
+        if "ext::" in w:
+            return True, "ssh-exec-option:git-ext", (
+                "git's ext:: transport runs the rest of the URL as a local "
+                "command, invisible to the command interceptor"
+            )
+        j += 1
+    return False, "", ""
+
+
+def _judge_exec_env(word: str, following: str) -> tuple[bool, str, str]:
+    """An assignment (or setx NAME value) of a run-this-locally variable."""
+    m = _EXEC_ENV_WORD_RE.match(word)
+    if not m or m.group(1).upper() not in _EXEC_ENV_NAMES:
+        return False, "", ""
+    name = m.group(1).upper()
+    value = m.group(2) if m.group(2) is not None else following
+    value = value.strip()
+    if not value or value == "=":
+        return False, "", ""  # unsetting it
+    if name in _SSH_COMMAND_ENV_NAMES and _plain_ssh_command(value):
+        return False, "", ""
+    return True, "ssh-exec-option:env", (
+        f"{name} names a program or library that ssh, git, rsync or the "
+        "dynamic loader runs locally, invisible to the command interceptor"
+    )
 
 
 def _detect_ssh_exec_argv(command: str, depth: int = 0) -> tuple[bool, str, str]:
@@ -460,11 +697,52 @@ def _detect_ssh_exec_argv_once(
     # judged, so backslash-dot escape tricks under Git Bash stay refused.
     posix_on_windows = _IS_WINDOWS and backslash_escapes and "\\" in command
     words = [w for w, _q in pairs]
+    quoted = [q for _w, q in pairs]
     at_cmd_pos = True
+    assign_ctx = False
+    # Short flags of the current sudo/env/doas-style word that take the
+    # next word as their value (`sudo -u x GIT_SSH=... git`): that value
+    # does not end the run of assignments.
+    ctx_value_flags = ""
+    ctx_value_next = False
     for idx, (w, was_quoted) in enumerate(pairs):
         if w in _SHELL_SEPARATORS:
             at_cmd_pos = True
+            assign_ctx = False
+            ctx_value_next = False
             continue
+        if assign_ctx and ctx_value_next:
+            ctx_value_next = False
+            continue
+        if assign_ctx and w[:2] == "--":
+            ctx_value_next = w.lower() in _CTX_LONG_VALUE_FLAGS
+        elif assign_ctx and w[:1] == "-" and len(w) > 1:
+            ctx_value_next = w[-1] in ctx_value_flags
+        if at_cmd_pos or assign_ctx or w[:5].lower() == "$env:":
+            following = words[idx + 1] if idx + 1 < len(words) else ""
+            if following == "=" and idx + 2 < len(words):
+                following = words[idx + 2]
+            if following in _SHELL_SEPARATORS:
+                following = ""
+            needs_value = "=" in w or assign_ctx or w[:5].lower() == "$env:"
+            if needs_value:
+                hit = _judge_exec_env(w, following)
+                if hit[0]:
+                    return hit
+        if (at_cmd_pos or assign_ctx) and _ssh_basename(w) in _ASSIGNMENT_CONTEXT_WORDS:
+            assign_ctx = True
+            ctx_value_flags = _CMD_PREFIX_WORDS.get(_ssh_basename(w), "")
+        elif assign_ctx and not (w.startswith(("-", "/")) or "=" in w or w.upper() in _EXEC_ENV_NAMES):
+            assign_ctx = False
+        base = _ssh_basename(w)
+        if base == "rsync":
+            hit = _judge_rsync_argv(words, idx + 1)
+            if hit[0]:
+                return hit
+        elif base == "git":
+            hit = _judge_git_argv(words, idx + 1)
+            if hit[0]:
+                return hit
         family = _ssh_family(w)
         if family is None and at_cmd_pos and w[:1] in ("$", "`", "%"):
             # The command word itself is dynamic (`$(echo ssh) -o ...`,
@@ -487,6 +765,11 @@ def _detect_ssh_exec_argv_once(
             hit = _walk_ssh_argv(
                 words, walk_from, family,
                 posix_on_windows and ".." not in command.replace("\\", ""),
+                # A dynamic command word is only a guess at ssh: keep
+                # that walk to the option judgements it always had.
+                quoted if _ssh_family(w) is not None else None,
+                _ssh_family(w) is not None
+                and (base in _SSH_STRICT_BINARIES or base not in _SSH_BINARIES),
             )
             if hit[0]:
                 return hit
@@ -494,6 +777,18 @@ def _detect_ssh_exec_argv_once(
                 for later in words[idx + 1:]:
                     if later in _SHELL_SEPARATORS:
                         break
+                    if later.lower() == "-b" and _ssh_basename(w) == "psftp":
+                        return True, "ssh-exec-option:batchfile", (
+                            "psftp -b runs a batch file, and a line starting "
+                            "with '!' in it runs a local command the command "
+                            "interceptor cannot see"
+                        )
+                    if later.lower() == "-load":
+                        return True, "ssh-exec-option:saved-session", (
+                            "PuTTY -load applies a saved session, which can "
+                            "carry a local proxy command the command "
+                            "interceptor cannot see"
+                        )
                     if later.lower() == "-proxycmd":
                         return True, "ssh-exec-option:proxycmd", (
                             "PuTTY -proxycmd runs its value as a local command, "
@@ -596,13 +891,337 @@ def validate_command(command: str) -> tuple[bool, str | None]:
     return ok, err
 
 
-def _validate_command_tiered_once(command: str) -> tuple[bool, str, str | None]:
+# ── Command-position view (2026-12-30) ───────────────────────────────
+#
+# One tokenised reading of a command line shared by the catastrophic
+# block list and the delete detector: split into simple commands at
+# `; & | ( )` and newlines, drop assignments and the prefix words that
+# only run another command (sudo, env, xargs, ...), and look at the word
+# that is actually executed. Payloads handed to another shell or
+# interpreter (`bash -c`, `python -c`, `eval`, `find -exec`) are scanned
+# again, to a bounded depth.
+
+_MAX_NESTED_SCAN_DEPTH = 4
+
+# Prefix word -> its short flags that consume the next word.
+_CMD_PREFIX_WORDS: dict[str, str] = {
+    "sudo": "ughpCDRTU", "doas": "uC", "env": "uSC", "command": "",
+    "exec": "a", "nohup": "", "time": "fo", "xargs": "IiLlnPsdEa",
+    "then": "", "do": "", "else": "", "elif": "", "if": "", "while": "",
+    "until": "", "builtin": "", "nice": "n", "ionice": "cnp", "setsid": "",
+    "stdbuf": "ioe", "timeout": "sk", "busybox": "", "watch": "n",
+    "start": "", "call": "", "wsl": "du", "chroot": "", "strace": "eopsu",
+}
+_ASSIGNMENT_WORD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+_EXE_SUFFIXES = (".exe", ".com", ".cmd", ".bat")
+
+_POSIX_SHELL_NAMES = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh",
+    "su", "runuser",
+})
+_POWERSHELL_NAMES = frozenset({"powershell", "pwsh"})
+_EVAL_NAMES = frozenset({"eval", "iex", "invoke-expression"})
+# Interpreter -> flags whose next word is a program text.
+_INTERPRETER_FLAGS: dict[str, tuple[str, ...]] = {
+    "python": ("-c",), "py": ("-c",), "pypy": ("-c",),
+    "perl": ("-e", "-E"), "ruby": ("-e",), "lua": ("-e",), "php": ("-r",),
+    "node": ("-e", "--eval", "-p", "--print"),
+    "nodejs": ("-e", "--eval", "-p", "--print"),
+    "deno": ("eval",), "bun": ("-e", "--eval"), "osascript": ("-e",),
+}
+_INTERPRETER_NAME_RE = re.compile(r"^(python|pypy)[\d.]*$")
+# A program text is only searched for command strings when it can run one.
+_INTERP_EXEC_RE = re.compile(
+    r"system|popen|subprocess|exec|spawn|check_output|check_call|getoutput"
+    r"|\brun\s*\(|`|%x|\bqx\b|passthru|start-process",
+    re.IGNORECASE,
+)
+_INTERP_DELETE_RE = re.compile(
+    r"shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)\s*\(|\.unlink\s*\("
+    r"|\b(?:rm|unlink|rmdir)Sync\s*\(|fs\.(?:rm|unlink|rmdir)\s*\("
+    r"|File\.delete|FileUtils\.rm|\bunlink\s*\(|\.rmtree\s*\(",
+)
+
+# Targets no recursive delete may name.
+_RM_ROOT_TARGETS = frozenset({
+    "/", "/*", "~", "~/", "~/*", "$home", "$home/", "$home/*", "${home}",
+    "${home}/", "${home}/*", "%userprofile%", "$env:userprofile",
+    "%systemroot%", "$env:systemroot", "%systemdrive%", "$env:systemdrive",
+    ".", "..", "*", "./*", "/.", "/..",
+})
+_RM_SYSTEM_DIRS = frozenset({
+    "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "opt",
+    "proc", "root", "run", "sbin", "srv", "sys", "usr", "var",
+    "system", "library", "applications", "users", "volumes", "private",
+    "windows", "program files", "program files (x86)", "programdata",
+})
+_RM_NAMES = frozenset({"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"})
+_RM_RECURSIVE_FLAGS = frozenset({"--recursive", "-recurse", "-rec", "-r", "/s", "--no-preserve-root"})
+_DD_SAFE_DEVICES = ("null", "zero", "stdout", "stderr", "tty", "fd/", "shm/", "full", "random", "urandom")
+
+
+def _cmd_name(word: str) -> str:
+    """The program a command word runs: basename, lower-case, no .exe."""
+    w = word.strip("`").lstrip("{")
+    if w[:1] == "$" or not w:
+        return ""  # dynamic: cannot be named statically
+    base = w.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    for suffix in _EXE_SUFFIXES:
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+def _strip_command_prefixes(seg: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+    """Drop assignments and run-another-command prefixes from one segment."""
+    i, n = 0, len(seg)
+    while i < n:
+        w, quoted = seg[i]
+        if not quoted and (_ASSIGNMENT_WORD_RE.match(w) or w in ("{", "!", "}")):
+            i += 1
+            continue
+        name = _cmd_name(w)
+        if name not in _CMD_PREFIX_WORDS:
+            break
+        argflags = _CMD_PREFIX_WORDS[name]
+        i += 1
+        while i < n:
+            f = seg[i][0]
+            if name == "env" and _ASSIGNMENT_WORD_RE.match(f):
+                i += 1
+            elif f == "--":
+                i += 1
+                break
+            elif (f.startswith("-") and len(f) > 1) or (name in ("start", "call") and f.startswith("/")):
+                takes_arg = len(f) == 2 and f[1] in argflags
+                i += 2 if takes_arg else 1
+            else:
+                break
+        if name == "timeout" and i < n:
+            i += 1  # the duration
+        if name == "start" and i < n and seg[i][1]:
+            i += 1  # start "title" program
+    return seg[i:]
+
+
+def _iter_commands(command: str, backslash_escapes: bool = True):
+    """Yield (argv, piped) for every simple command in `command`.
+
+    argv is [(word, was_quoted)] with prefixes stripped; piped is True
+    when the command reads the previous command's output.
+    """
+    # A backtick is command substitution in POSIX shells: whatever sits
+    # inside runs. (PowerShell's backtick escape is undone by _desplice.)
+    pairs = _shell_words(command.replace("`", " ; "), backslash_escapes)
+    seg: list[tuple[str, bool]] = []
+    seps: list[str] = []
+    piped = False
+    for w, quoted in [*pairs, (";", False)]:
+        if not quoted and w in _SHELL_SEPARATORS:
+            if seg:
+                argv = _strip_command_prefixes(seg)
+                if argv:
+                    yield argv, piped
+                seg, seps = [], []
+            seps.append(w)
+            continue
+        if not seg:
+            piped = seps in (["|"], ["|", "&"])
+        if not quoted and seg and w[:1] == "{" and "," not in w and "}" not in w:
+            # `ForEach-Object {Remove-Item $_}`: a script block starts here.
+            argv = _strip_command_prefixes(seg)
+            if argv:
+                yield argv, piped
+            seg, piped = [], False
+        seg.append((w, quoted))
+
+
+def _nested_payloads(argv: list[tuple[str, bool]]) -> list[tuple[str, str]]:
+    """Command text this command hands to another shell or interpreter.
+
+    Returns (payload, mode) pairs; mode is "shell", "interp" (a program
+    in another language) or "b64" (PowerShell -EncodedCommand).
+    """
+    name = _cmd_name(argv[0][0])
+    words = [w for w, _q in argv[1:]]
+    out: list[tuple[str, str]] = []
+    if name in _POSIX_SHELL_NAMES:
+        for i, w in enumerate(words):
+            if w.startswith("--command="):
+                out.append((w.split("=", 1)[1], "shell"))
+            elif (w == "--command" or (w[:1] == "-" and w[1:2] != "-" and "c" in w[1:])) and i + 1 < len(words):
+                out.append((words[i + 1], "shell"))
+                break
+    elif name in _POWERSHELL_NAMES:
+        for i, w in enumerate(words):
+            lw = w.lower()
+            if lw[:1] in "-/" and len(lw) >= 2:
+                flag = "-" + lw[1:]
+                if "-encodedcommand".startswith(flag) and i + 1 < len(words):
+                    out.append((words[i + 1], "b64"))
+                elif "-command".startswith(flag):
+                    out.append((" ".join(words[i + 1:]), "shell"))
+                    break
+                continue
+            out.append((" ".join(words[i:]), "shell"))
+            break
+    elif name == "cmd":
+        for i, w in enumerate(words):
+            if w.lower() in ("/c", "/k", "/r"):
+                out.append((" ".join(words[i + 1:]), "shell"))
+                break
+    elif name in _EVAL_NAMES:
+        out.append((" ".join(words), "shell"))
+    elif name == "find":
+        for i, w in enumerate(words):
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                rest = words[i + 1:]
+                for stop in ("+",):
+                    if stop in rest:
+                        rest = rest[: rest.index(stop)]
+                out.append((" ".join(rest), "shell"))
+    elif name in ("awk", "gawk", "mawk"):
+        for w in words:
+            if not w.startswith("-"):
+                out.append((w, "interp"))
+                break
+    else:
+        key = "python" if _INTERPRETER_NAME_RE.match(name) else name
+        flags = _INTERPRETER_FLAGS.get(key)
+        if flags:
+            for i, w in enumerate(words):
+                if "=" in w and w.split("=", 1)[0] in flags:
+                    out.append((w.split("=", 1)[1], "interp"))
+                elif (w in flags or (key in ("perl", "ruby") and w[:1] == "-" and w[1:2] != "-" and w[-1:] in "eE")) and i + 1 < len(words):
+                    out.append((words[i + 1], "interp"))
+    return [(p, m) for p, m in out if p.strip()]
+
+
+def _interp_command_strings(program: str) -> list[str]:
+    """String literals of a program text that may be run as a command."""
+    if not _INTERP_EXEC_RE.search(program):
+        return []
+    literals = [m[1:-1] for m in _QUOTED_RUN.findall(program) if len(m) > 2]
+    if len(literals) > 1:
+        literals.append(" ".join(literals))  # subprocess.run(["rm", "-rf", "/"])
+    return literals
+
+
+def _is_stdin_shell(name: str, words: list[str]) -> bool:
+    """True when `name words...` would run whatever arrives on stdin."""
+    if name in _EVAL_NAMES:
+        return True
+    is_interp = bool(_INTERPRETER_NAME_RE.match(name)) or name in _INTERPRETER_FLAGS
+    if not (name in _POSIX_SHELL_NAMES or name in _POWERSHELL_NAMES or is_interp):
+        return False
+    if name in ("su", "runuser"):
+        return False
+    for w in words:
+        if w in ("-", "-s"):
+            return True
+        if w[:1] == "-" and name in _POWERSHELL_NAMES and "-command".startswith(w.lower()):
+            return False
+        if w[:1] == "-" and w[1:2] != "-" and "c" in w[1:] and name in _POSIX_SHELL_NAMES:
+            return False
+        if w[:1] != "-" or (is_interp and w in _INTERPRETER_FLAGS.get(name, ("-c",))):
+            return False  # a script file, or an inline program
+    return True
+
+
+def _rm_is_catastrophic(name: str, words: list[str]) -> str | None:
+    """A recursive delete aimed at /, the home directory or a system dir."""
+    recursive = False
+    targets: list[str] = []
+    for w in words:
+        lw = w.lower()
+        if lw in _RM_RECURSIVE_FLAGS or lw.startswith("-recurse"):
+            recursive = True
+        elif name == "rm" and w[:1] == "-" and w[1:2] != "-":
+            recursive = recursive or "r" in lw[1:]
+        elif w[:1] == "-" or (name in ("rd", "rmdir", "del", "erase") and re.fullmatch(r"/[a-zA-Z]", w)):
+            continue
+        else:
+            targets.append(w)
+    if not recursive:
+        return None
+    for t in targets:
+        norm = t.lower().replace("\\", "/")
+        if norm in _RM_ROOT_TARGETS or re.fullmatch(r"[a-z]:/?\*?", norm):
+            return t
+        m = re.fullmatch(r"(?:[a-z]:)?/([^/]+)(?:/\*?)?", norm)
+        if m and m.group(1) in _RM_SYSTEM_DIRS:
+            return t
+    return None
+
+
+def _catastrophic_command(argv: list[tuple[str, bool]]) -> str | None:
+    """Return the block-list entry this simple command matches, if any."""
+    name = _cmd_name(argv[0][0])
+    words = [w for w, _q in argv[1:]]
+    lwords = [w.lower() for w in words]
+    if name in _BLOCKED_COMMAND_WORDS:
+        return name
+    if name.startswith("mkfs"):
+        return "mkfs"
+    if name in ("init", "telinit") and lwords[:1] in (["0"], ["6"]):
+        return f"init {lwords[0]}"
+    if name == "systemctl":
+        for w in lwords:
+            if w in ("poweroff", "reboot", "halt", "kexec"):
+                return w
+    if name == "cipher" and any(w.startswith("/w") for w in lwords):
+        return "cipher /w"
+    if name == "dd":
+        for w in lwords:
+            if w.startswith("of=/dev/") and not w[8:].startswith(_DD_SAFE_DEVICES):
+                return f"dd {w}"
+    if name in _RM_NAMES:
+        target = _rm_is_catastrophic(name, words)
+        if target is not None:
+            return f"recursive delete of {target}"
+    return None
+
+
+def _live_block_scan(command: str, depth: int) -> str | None:
+    """Error text when an executed command matches the block list."""
+    readings = (True, False) if "\\" in command else (True,)
+    for reading in readings:
+        for argv, piped in _iter_commands(command, reading):
+            hit = _catastrophic_command(argv)
+            if hit:
+                return f"Command blocked (safety): contains '{hit}'"
+            name = _cmd_name(argv[0][0])
+            if piped and _is_stdin_shell(name, [w for w, _q in argv[1:]]):
+                return (
+                    f"Command blocked (safety): pipes data into '{name}', which "
+                    "runs it as code the command gate cannot inspect. Write the "
+                    "script to a file and review it, or pass the command inline"
+                )
+            if depth >= _MAX_NESTED_SCAN_DEPTH:
+                continue
+            for payload, mode in _nested_payloads(argv):
+                if mode == "b64":
+                    decoded = _decode_powershell_base64(payload)
+                    subs = [decoded] if decoded else []
+                elif mode == "interp":
+                    subs = _interp_command_strings(payload)
+                else:
+                    subs = [payload]
+                for sub in subs:
+                    ok, tier, err = validate_command_tiered(sub, depth + 1)
+                    if not ok and tier == "high":
+                        return f"{err} (inside the command given to '{name}')"
+    return None
+
+
+def _validate_command_tiered_once(command: str, depth: int = 0) -> tuple[bool, str, str | None]:
     """Block-list scan that distinguishes real matches from string-literal hits.
 
     Returns (ok, tier, error_message).
       - ok=True, tier="" — command passes
-      - ok=False, tier="high" — match against the live (string-stripped) form;
-        the keyword is actually being executed.
+      - ok=False, tier="high" — a block-list command is actually executed:
+        at command position of a segment, or inside the payload of a shell
+        / interpreter wrapper (`bash -c`, `python -c`, `eval`, ...).
       - ok=False, tier="low" — match only appears inside a quoted string
         literal; a literal `format` inside `"format the disk"` is data, not
         an execution. Callers (e.g. sassy_shell) may downgrade to log+allow.
@@ -626,43 +1245,51 @@ def _validate_command_tiered_once(command: str) -> tuple[bool, str, str | None]:
             "invocation outside the MCP tool surface."
         )
 
+    live = _live_block_scan(command, depth)
+    if live:
+        return False, "high", live
+
     cmd_raw = command.strip().lower()
     cmd_stripped = _strip_quoted_strings(cmd_raw)
 
     scan_literals = bool(_get_config_value("interceptor.scanStringLiterals", False))
+    literal_tier = "high" if scan_literals else "low"
+    literal_suffix = "" if scan_literals else " inside a string literal"
+
+    for blocked in _HARDCODED_BLOCKS:
+        if blocked in cmd_stripped:
+            return False, "high", f"Command blocked (safety): contains '{blocked}'"
+
+    # Block-list vocabulary that appears only inside a quoted string.
+    for needle in sorted(_WORD_MATCH_BLOCKS):
+        pat = _word_boundary_pattern(needle)
+        if pat.search(cmd_raw) and not pat.search(cmd_stripped):
+            return False, literal_tier, f"Command contains '{needle}'{literal_suffix}"
+    for needle in _LITERAL_ONLY_NEEDLES:
+        if needle in cmd_raw and needle not in cmd_stripped:
+            return False, literal_tier, f"Command contains '{needle}'{literal_suffix}"
 
     def _classify(needle: str, label: str) -> tuple[bool, str, str | None]:
-        # Single-word entries get standalone-token matching so PowerShell
-        # verb-Noun pairs ("Format-Table", "-Format", "Format-List") and
-        # English prose ("the format of the file") don't trip the block.
-        # Multi-token entries (with spaces/slashes/colons) keep substring
-        # semantics — those patterns are already unambiguous.
-        if needle in _WORD_MATCH_BLOCKS:
+        # User-configured entries: single words get standalone-token
+        # matching so PowerShell verb-Noun pairs ("Format-Table", "-Format")
+        # don't trip the block; multi-token entries keep substring semantics.
+        if needle in _WORD_MATCH_BLOCKS or re.fullmatch(r"[\w.]+", needle):
             pat = _word_boundary_pattern(needle)
             if pat.search(cmd_stripped):
                 return False, "high", f"Command blocked ({label}): contains '{needle}'"
             if pat.search(cmd_raw):
-                tier = "high" if scan_literals else "low"
-                suffix = "" if scan_literals else " inside a string literal"
-                return False, tier, f"Command contains '{needle}'{suffix}"
+                return False, literal_tier, f"Command contains '{needle}'{literal_suffix}"
             return True, "", None
 
         if needle in cmd_stripped:
             return False, "high", f"Command blocked ({label}): contains '{needle}'"
         if needle in cmd_raw:
-            tier = "high" if scan_literals else "low"
-            suffix = "" if scan_literals else " inside a string literal"
-            return False, tier, f"Command contains '{needle}'{suffix}"
+            return False, literal_tier, f"Command contains '{needle}'{literal_suffix}"
         return True, "", None
-
-    for blocked in _HARDCODED_BLOCKS:
-        ok, tier, err = _classify(blocked, "safety")
-        if not ok:
-            return ok, tier, err
 
     blocked_commands = _get_config_value("blockedCommands", [])
     for blocked in blocked_commands:
-        ok, tier, err = _classify(blocked.lower(), "config")
+        ok, tier, err = _classify(str(blocked).lower(), "config")
         if not ok:
             return ok, tier, err
 
@@ -699,32 +1326,33 @@ def _desplice(command: str) -> str:
     return out
 
 
-def validate_command_tiered(command: str) -> tuple[bool, str, str | None]:
+def validate_command_tiered(command: str, _depth: int = 0) -> tuple[bool, str, str | None]:
     """Block-list scan; see _validate_command_tiered_once for the tiers.
 
     Also scans the de-spliced view (see _desplice) and reports a
     high-tier hit there as high: a spliced keyword is always executed,
-    never a string literal.
+    never a string literal. `_depth` is the wrapper-payload nesting level
+    (internal).
     """
-    result = _validate_command_tiered_once(command)
+    result = _validate_command_tiered_once(command, _depth)
     if not result[0] and result[1] == "high":
         return result
     spliced = _desplice(command)
     if spliced != command:
-        alt = _validate_command_tiered_once(spliced)
+        alt = _validate_command_tiered_once(spliced, _depth)
         if not alt[0] and alt[1] == "high":
             return False, "high", f"{alt[2]} (after removing quote/escape splicing)"
     return result
 
 
-def detect_delete_intent(command: str) -> tuple[bool, str]:
+def detect_delete_intent(command: str, _depth: int = 0) -> tuple[bool, str]:
     """Detect delete intent; also checks the de-spliced view (see _desplice)."""
-    hit = _detect_delete_intent_once(command)
+    hit = _detect_delete_intent_once(command, _depth)
     if hit[0]:
         return hit
     spliced = _desplice(command)
     if spliced != command:
-        return _detect_delete_intent_once(spliced)
+        return _detect_delete_intent_once(spliced, _depth)
     return False, ""
 
 
@@ -971,6 +1599,7 @@ _DESTRUCTIVE_PATTERNS = [
     (re.compile(r"\[system\.io\.file\]::delete"),                                                         ".net file.delete"),
     (re.compile(r"\[system\.io\.directory\]::delete"),                                                    ".net directory.delete"),
     (re.compile(r"\[io\.file\]::delete"),                                                                 ".net file.delete"),
+    (re.compile(r"\[io\.directory\]::delete"),                                                            ".net directory.delete"),
     # Out-File -Force / -Overwrite replaces any existing file.
     (re.compile(r"\bout-file\b[^|;&\n]*\s-force\b"),                                                      "out-file -force"),
     (re.compile(r"\bout-file\b[^|;&\n]*\s-overwrite\b"),                                                  "out-file -overwrite"),
@@ -1034,6 +1663,11 @@ _PATTERN_TIERS: dict[str, str] = {
     "truncate-by-redirect":  "low",
     "move-item to $null":    "medium",
     "redirect to $null":     "low",
+    "find -delete":          "high",
+    "git clean -f":          "medium",
+    "shred":                 "high",
+    "truncate -s 0":         "medium",
+    "interpreter-delete":    "medium",
 }
 
 
@@ -1172,7 +1806,61 @@ def _scan_segment(seg_lower: str, seg_orig: str) -> tuple[bool, str]:
     return False, ""
 
 
-def _detect_delete_intent_once(command: str) -> tuple[bool, str]:
+def _delete_scan_tokens(command: str, depth: int) -> tuple[bool, str]:
+    """Delete intent at command position (see _iter_commands).
+
+    Sees what first-word matching on raw text cannot: `(rm x)`, `{ rm x; }`,
+    `sudo rm x`, `/bin/rm x`, `\\rm x`, `find . -delete`, `git clean -fd`,
+    `shred`, `truncate -s 0`, and payloads handed to another shell or
+    interpreter. Words inside quoted arguments (`echo "rm"`, `git commit -m
+    "rm old file"`) and plain arguments (`grep rm file`) are not commands
+    and do not match.
+    """
+    readings = (True, False) if "\\" in command else (True,)
+    for reading in readings:
+        for argv, _piped in _iter_commands(command, reading):
+            name = _cmd_name(argv[0][0])
+            words = [w for w, _q in argv[1:]]
+            if name in _DELETE_KEYWORDS:
+                return True, name
+            if name == "find" and "-delete" in words:
+                return True, "find -delete"
+            if name == "shred":
+                return True, "shred"
+            if name == "truncate" and re.search(r"(?:^| )(?:-s ?|--size[= ])0\b", " ".join(words)):
+                return True, "truncate -s 0"
+            if name == "git":
+                positional = [w for w in words if w[:1] != "-"]
+                if positional[:1] == ["clean"]:
+                    flags = [w for w in words if w[:1] == "-"]
+                    force = any(w == "--force" or (w[1:2] != "-" and "f" in w) for w in flags)
+                    dry = any(w == "--dry-run" or (w[1:2] != "-" and "n" in w) for w in flags)
+                    if force and not dry:
+                        return True, "git clean -f"
+            if depth >= _MAX_NESTED_SCAN_DEPTH:
+                continue
+            for payload, mode in _nested_payloads(argv):
+                if mode == "b64":
+                    decoded = _decode_powershell_base64(payload)
+                    if decoded:
+                        is_del, kw = detect_delete_intent(decoded, depth + 1)
+                        if is_del:
+                            return True, f"encodedcommand:{kw}"
+                    continue
+                if mode == "interp":
+                    if _INTERP_DELETE_RE.search(payload):
+                        return True, "interpreter-delete"
+                    subs = _interp_command_strings(payload)
+                else:
+                    subs = [payload]
+                for sub in subs:
+                    is_del, kw = detect_delete_intent(sub, depth + 1)
+                    if is_del:
+                        return True, kw
+    return False, ""
+
+
+def _detect_delete_intent_once(command: str, depth: int = 0) -> tuple[bool, str]:
     """Detect if a command attempts to delete files/directories.
 
     Returns (is_delete, matched_keyword).
@@ -1190,7 +1878,7 @@ def _detect_delete_intent_once(command: str) -> tuple[bool, str]:
         is_del, kw = _scan_segment(seg_orig.lower(), seg_orig)
         if is_del:
             return True, kw
-    return False, ""
+    return _delete_scan_tokens(command, depth)
 
 
 # ── Protected Paths — never delete/overwrite ────────────────────────
@@ -1304,10 +1992,40 @@ def _sensitive_read_roots() -> list[Path]:
     ]
     # SassyMCP's own token store — even read access here is a credential leak
     try:
-        from sassymcp._paths import LICENSE_FILE, TOKENS_FILE
-        roots += [TOKENS_FILE, LICENSE_FILE]
+        from sassymcp._paths import (
+            BROWSER_DIR,
+            CONFIG_FILE,
+            HOME,
+            LICENSE_FILE,
+            OAUTH_FILE,
+            SSL_KEY,
+            TOKENS_FILE,
+        )
+        roots += [
+            TOKENS_FILE, LICENSE_FILE, BROWSER_DIR,
+            # OAuth client/refresh-token store, TLS private key, the config
+            # file (auth and remote-policy fields), the control-panel bearer
+            # token, the license-activation secret.
+            OAUTH_FILE, SSL_KEY, CONFIG_FILE,
+            HOME / "control_panel.token", HOME / "lemonsqueezy.json",
+            HOME / "sbrowser_client.key",  # what Sassy Browser knows this client by
+        ]
+        # The audit trail (commands, paths, arguments), with its rotations.
+        for stem in ("audit.log", "audit.jsonl"):
+            roots.append(HOME / stem)
+            roots += [HOME / f"{stem}.{i}" for i in range(1, 6)]
     except Exception:
         pass
+    # Sassy Browser's MCP token, in the per-OS config directory.
+    appdata = os.environ.get("APPDATA")
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    for config_dir in (
+        Path(xdg) if xdg else home / ".config",
+        home / ".config",
+        home / "Library" / "Application Support",
+        Path(appdata) if appdata else home / "AppData" / "Roaming",
+    ):
+        roots.append(config_dir / "SassyBrowser" / "mcp_token.txt")
     if os.name == "nt":
         roots += [
             # Browser credential databases (Chrome / Edge / Brave / Firefox)

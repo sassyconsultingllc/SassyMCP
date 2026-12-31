@@ -2,7 +2,14 @@
    Copyright (c) 2026 Shane Smith / Sassy Consulting LLC
    SPDX-License-Identifier: Apache-2.0
 -->
-# Release provenance — SassyMCP v1.16.0
+# Release provenance
+
+> **Status, 2026-12-31.** Signing and attestation (the sections "Verify a
+> download" and "What is attested" below) were added to
+> `.github/workflows/release.yml` after v1.21.2. That workflow only runs on
+> a tag, so it is **untested until the next release**. Releases up to and
+> including v1.21.2 have a `SHA256SUMS` file at most, no signature and no
+> attestation.
 
 How a SassyMCP release is built, published, and verified end-to-end: from
 the git tag, through the GitHub Actions release workflow, through OIDC
@@ -33,13 +40,17 @@ Single workflow file: `.github/workflows/release.yml` (`name: Release`).
      `sassymcp-macos` binary. **Note: unsigned** — Gatekeeper quarantines
      it as an unidentified developer binary (see `publish` step in the
      workflow for the exact user workaround).
-3. **GitHub Release** (`release` job). Downloads all artifacts and creates
-   the GitHub Release with `gh release create`, attaching `sassymcp.exe`,
-   `sassymcp-macos`, the `.dxt`/`.mcpb`, and the `.vsix`. Release notes
-   come from `docs/releases/v<ver>.md` when present, else auto-generated.
-4. **PyPI** (`publish-pypi` job). Builds sdist + wheel fresh in CI
-   (`python -m build`), verifies the `mcp-name` ownership marker survives
-   into wheel METADATA (the MCP Registry later checks it), then publishes
+3. **GitHub Release** (`release` job, after `test` and every build).
+   Downloads all artifacts, writes and signs `SHA256SUMS`, attests every
+   file, and creates the GitHub Release with `gh release create`, attaching
+   `sassymcp.exe`, `sassymcp-macos`, the `.dxt`/`.mcpb`, the `.vsix`, the
+   wheel and sdist, `SHA256SUMS` and `SHA256SUMS.sigstore.json`. Release
+   notes come from `docs/releases/v<ver>.md` when present, else
+   auto-generated.
+4. **PyPI** (`build-dist`, then `publish-pypi`). `build-dist` builds the
+   sdist + wheel (`uv build`) and verifies the `mcp-name` ownership marker
+   survives into wheel METADATA (the MCP Registry later checks it).
+   `publish-pypi` uploads those same files
    with `pypa/gh-action-pypi-publish@release/v1` using
    `permissions: id-token: write` — **OIDC Trusted Publishing. No PyPI
    API token exists in CI; nothing to leak or rotate.** `skip-existing:
@@ -54,49 +65,112 @@ Single workflow file: `.github/workflows/release.yml` (`name: Release`).
    **and** when the repo variable `PUBLISH_VSIX == 'true'`, using the
    `VSCE_PAT` secret — currently a token-based path, not OIDC.
 
-## What is attested today
+## Verify a download
 
-- **OIDC Trusted Publishing for PyPI and the MCP Registry** — the CI job,
-  not a human, presents a short-lived identity to PyPI/`mcp-publisher`;
-  there are no long-lived publish tokens for those two surfaces.
-- **Tag↔source version lock** — three jobs independently fail if
-  `refs/tags/vX.Y.Z` ≠ `sassymcp/__init__.py` `__version__`.
-- **Reproducible-ish builds in CI** — every artifact is rebuilt from the
-  tagged commit on fresh hosted runners; the VSIX/DXT/manifest versions
-  are mechanically synced to `__version__`, not hand-edited.
-- **SHA-256 sidecar naming the self-updater understands** —
-  `sassymcp/modules/updater.py::_fetch_checksum()` looks for
-  `<asset_name>.sha256`, `SHA256SUMS`, or `checksums.txt` in the release
-  asset list and refuses to complete an update when a published sidecar
-  fails verification (`require_checksum=True`).
+Every release from the first one after v1.21.2 attaches, next to the
+files themselves:
 
-## What is NOT attested today (follow-ups, not blockers)
+- `SHA256SUMS`: one line per release file (`sassymcp.exe`,
+  `sassymcp-macos`, the `.dxt`, `.mcpb`, `.vsix`, the wheel and the sdist).
+- `SHA256SUMS.sigstore.json`: the Sigstore signature of `SHA256SUMS`, made
+  by the release workflow with no long-lived key ("keyless").
 
-- **No SLSA / Sigstore attestations.** Neither PyPI uploads nor GitHub
-  release assets carry signed build provenance. Adding this would take:
-  adding `attestations: write` to the relevant job permissions and a
-  step running `actions/attest-build-provenance@v2` (or
-  `pypa/gh-action-pypi-publish`'s built-in attestations, which need no
-  workflow change beyond trusting the action version), then publishing the
-  resulting `.sigstore.json` / `.attestation` bundles alongside the
-  release assets and documenting `sigstore verify` for users.
-- **The self-updater's SHA-256 check has a trust limit** (see
-  `docs/SUPPLY_CHAIN.md`): the sidecar travels in the same channel as the
-  asset, so it detects corruption/mismatch but cannot prove origin by
-  itself.
-- **macOS universal binary is unsigned** — no Developer ID signing or
-  notarization; Gatekeeper flags it until the user clears quarantine.
-  Signing would need an Apple Developer account + cert/notary secrets
-  wired into the `build-macos-universal` job.
+Download the file you want plus those two into one folder. Replace
+`v1.22.0` with the release tag.
+
+**1. Check who signed the checksum file** ([cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.4 or newer):
+
+```sh
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.sigstore.json --new-bundle-format \
+  --certificate-identity-regexp '(?i)^https://github\.com/sassyconsultingllc/sassymcp/\.github/workflows/release\.yml@refs/tags/v1\.22\.0$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+`Verified OK` means `SHA256SUMS` was signed by this repository's
+`release.yml` running for that tag, with a certificate issued for GitHub
+Actions. (`(?i)` only makes the repository name case-insensitive.)
+
+**2. Check the file against it:**
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS      # Linux
+shasum -a 256 --check --ignore-missing SHA256SUMS  # macOS
+```
+
+```powershell
+# Windows: compare with the line for the file in SHA256SUMS
+(Get-FileHash .\sassymcp.exe -Algorithm SHA256).Hash.ToLower()
+```
+
+**Or, instead of 1 and 2, check the build attestation** (GitHub CLI 2.49 or
+newer; works on any single release file):
+
+```sh
+gh attestation verify sassymcp.exe \
+  --repo sassyconsultingllc/SassyMCP \
+  --signer-workflow sassyconsultingllc/SassyMCP/.github/workflows/release.yml
+```
+
+**From inside SassyMCP.** `sassy_update_apply` checks the signature by
+itself before it trusts a checksum, when the `sigstore` Python package is
+installed (`pip install sigstore`; it is optional and not bundled in the
+prebuilt binaries). Its result has a `signature` field:
+
+- `signature: verified (...)`: signed by the release workflow for that tag.
+- `signature: not verified (reason)`: the package is not installed, or the
+  release has no `SHA256SUMS.sigstore.json` (older releases). The SHA-256
+  check still ran.
+- A signature that is present and wrong refuses the download.
+
+**PyPI.** `pip install sassymcp` gets the same wheel and sdist that are
+listed in `SHA256SUMS`. PyPI shows the Trusted Publisher (this repository's
+`release.yml`) on the release page.
+
+## What is attested
+
+- **Signed checksums.** The `release` job writes `SHA256SUMS` over every
+  attached file, signs it with `cosign sign-blob` using the workflow run's
+  OIDC identity, verifies its own signature, and only then creates the
+  release.
+- **Build provenance.** `actions/attest-build-provenance` records, for
+  every attached file and for `SHA256SUMS`, which workflow, commit and run
+  produced it.
+- **One build for PyPI and GitHub.** `build-dist` builds the wheel and
+  sdist once. `release` signs and attests those files and `publish-pypi`
+  uploads the same files.
+- **Nothing publishes on a broken build.** `release` and `publish-pypi`
+  need the test suite and every build job to pass.
+- **Dependencies from the lock.** The Windows and macOS binaries are built
+  from `uv sync --locked` (exact versions and hashes from `uv.lock`).
+- **Least privilege.** The workflow default is `contents: read`. Only
+  `release` can write to the repository; only `release`, `publish-pypi` and
+  `publish-registry` get an OIDC token.
+- **OIDC Trusted Publishing for PyPI and the MCP Registry**: no long-lived
+  publish tokens for those two.
+- **Tag and source version must match**, checked in the build jobs.
+
+## What is not covered
+
+- **A missing signature is reported, not refused.** Releases up to v1.21.2
+  have none, so `sassy_update_apply` falls back to the SHA-256 check when
+  `SHA256SUMS.sigstore.json` is absent. Someone who could replace release
+  files could also delete the signature; the result then says `signature:
+  not verified`. Use the `cosign` command above when it matters.
+- **Actions are pinned by tag, not by commit.** `actions/checkout@v4` and
+  the others in `release.yml` and `ci.yml` should be pinned to full commit
+  SHAs. The SHAs could not be looked up when this was written.
+- **PyInstaller, hatchling and the `@anthropic-ai/mcpb` and `vsce` tools**
+  are installed at build time at whatever version is current; they are not
+  in `uv.lock`.
+- **The Docker image** has its base image pinned by digest, but installs
+  Python dependencies from the `pyproject.toml` ranges, not from the lock.
+- **macOS universal binary is unsigned** by Apple: no Developer ID signing
+  or notarization; Gatekeeper flags it until the user clears quarantine.
 - **VSIX publish still uses a long-lived `VSCE_PAT` token** rather than
   OIDC.
-- **A SHA256SUMS file is not currently attached to GitHub releases** —
-  the updater supports it, but nothing in `release.yml` generates or
-  uploads one, so the check often degrades to a warning. (The
-  `SHA256SUMS` next to the local wheel/sdist in this task's `dist/` is a
-  manual step, not part of CI.)
 
-## The dist artifacts and their SHA256SUMS (v1.16.0)
+## Historical: the v1.16.0 dist artifacts and their SHA256SUMS
 
 Generated in CI by `python -m build` (`publish-pypi` job); rebuilt locally
 2026-09-21 for release staging. Filename pattern:
@@ -115,7 +189,7 @@ Both artifacts' internal metadata (`METADATA` in the wheel, `PKG-INFO` in
 the sdist) were sanity-checked to carry `Name: sassymcp`, `Version:
 1.16.0`.
 
-## How a user verifies a download
+### How those were checked (v1.16.0, before signing)
 
 **Manual check (any artifact):**
 
@@ -134,7 +208,6 @@ pip install --require-hashes -r <(printf 'sassymcp==1.16.0 \\\n    --hash=sha256
 ```
 
 Note the integrity caveat: hashes here prove *file integrity*, not origin.
-Until Sigstore/SLSA attestations are added (see above), origin rests on
-trust in the GitHub release channel and the OIDC-published PyPI listing —
-PyPI itself records the Trusted Publisher identity on the release page,
-which is the strongest check a user has today for the PyPI path.
+For releases made before signing was added, origin rests on trust in the
+GitHub release channel and the OIDC-published PyPI listing. For later
+releases use "Verify a download" at the top of this page.

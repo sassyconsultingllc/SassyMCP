@@ -19,6 +19,7 @@ state-changing install is a deliberate command.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -38,7 +39,28 @@ logger = logging.getLogger("sassymcp.updater")
 GITHUB_API = "https://api.github.com/repos/sassyconsultingllc/SassyMCP/releases"
 PYPI_API = "https://pypi.org/pypi/sassymcp/json"
 CACHE_TTL_SECONDS = 300
+# A download may exceed the asset's declared size by this much before it is
+# aborted; with no declared size the absolute cap applies.
+DOWNLOAD_SIZE_SLACK = 1 << 20
+MAX_DOWNLOAD_BYTES = 1 << 30
 USER_AGENT = f"sassymcp/{__version__} (+https://github.com/sassyconsultingllc/SassyMCP)"
+
+# Sigstore keyless signature of SHA256SUMS, made by the release workflow.
+SUMS_BUNDLE_NAME = "SHA256SUMS.sigstore.json"
+SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
+# The certificate names the workflow file and the tag it ran for. GitHub
+# writes the repository name with its own capitalisation, so both are listed.
+SIGNER_REPOSITORIES = ("sassyconsultingllc/SassyMCP", "sassyconsultingllc/sassymcp")
+SIGNER_WORKFLOW = ".github/workflows/release.yml"
+MAX_BUNDLE_BYTES = 1 << 20
+
+
+def signer_identities(tag: str) -> list[str]:
+    """The certificate identities accepted for release `tag`."""
+    return [
+        f"https://github.com/{repo}/{SIGNER_WORKFLOW}@refs/tags/{tag}"
+        for repo in SIGNER_REPOSITORIES
+    ]
 
 
 def _normalize(v: str) -> tuple[int, ...]:
@@ -97,6 +119,10 @@ class Updater:
     def __init__(self) -> None:
         self._cache: dict[str, Any] = {}
         self._cache_ts: float = 0.0
+        # Bytes of the checksum file _fetch_checksum last read, and its
+        # name: the signature is checked over exactly these bytes.
+        self._sums_bytes: bytes | None = None
+        self._sums_name: str | None = None
 
     def _http_json(self, url: str, timeout: float = 10.0) -> Any:
         req = urllib.request.Request(
@@ -192,9 +218,14 @@ class Updater:
             "sources": sources,
         }
 
-    def _refresh(self, force: bool = False) -> dict[str, Any]:
+    def _refresh(self, force: bool = False, include_prerelease: bool = False) -> dict[str, Any]:
         now = time.time()
-        if not force and self._cache and (now - self._cache_ts) < CACHE_TTL_SECONDS:
+        if (
+            not force
+            and self._cache
+            and (now - self._cache_ts) < CACHE_TTL_SECONDS
+            and self._cache.get("_include_prerelease", False) == include_prerelease
+        ):
             return self._cache
         try:
             releases = self._http_json(GITHUB_API)
@@ -203,8 +234,12 @@ class Updater:
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
             return {"error": f"GitHub API unreachable: {e}"}
 
-        # Filter out drafts & sort newest-first by version tuple
-        published = [r for r in releases if not r.get("draft")]
+        # Filter out drafts (and prereleases unless asked) & sort newest-first
+        # by version tuple
+        published = [
+            r for r in releases
+            if not r.get("draft") and (include_prerelease or not r.get("prerelease"))
+        ]
         published.sort(key=lambda r: _normalize(r.get("tag_name", "0.0.0")), reverse=True)
 
         latest = published[0] if published else None
@@ -215,6 +250,7 @@ class Updater:
             "release_url": latest.get("html_url") if latest else None,
             "all_versions": [r.get("tag_name") for r in published[:20]],
             "_releases": published[:5],  # cached for downstream tools
+            "_include_prerelease": include_prerelease,
         }
         if result["latest"]:
             result["upgradable"] = _normalize(result["latest"]) > _normalize(__version__)
@@ -224,12 +260,14 @@ class Updater:
         self._cache_ts = now
         return result
 
-    def check(self, force: bool = False, include_pypi: bool = True) -> dict[str, Any]:
+    def check(self, force: bool = False, include_pypi: bool = True,
+              include_prerelease: bool = False) -> dict[str, Any]:
         """Check for a newer SassyMCP release across GitHub and PyPI.
 
         Returns status from both sources and an overall upgradable flag.
+        Prereleases are ignored unless include_prerelease=True.
         """
-        state = self._refresh(force=force)
+        state = self._refresh(force=force, include_prerelease=include_prerelease)
         if "error" in state:
             return state
 
@@ -275,8 +313,9 @@ class Updater:
 
         return result
 
-    def list_assets(self, tag: str | None = None) -> dict[str, Any]:
-        state = self._refresh()
+    def list_assets(self, tag: str | None = None,
+                    include_prerelease: bool = False) -> dict[str, Any]:
+        state = self._refresh(include_prerelease=include_prerelease)
         if "error" in state:
             return state
         target_tag = tag or state["latest"]
@@ -328,17 +367,22 @@ class Updater:
         Returns (hex_digest, source_filename) on hit, (None, None) if no
         sidecar is published. The caller decides whether absence is fatal.
         """
+        self._sums_bytes = self._sums_name = None
         info = self.list_assets(tag=tag)
         if "error" in info:
             return None, None
         assets = info.get("assets") or []
-        # Per-asset .sha256 wins if present
-        sidecar = next((a for a in assets if a["name"] == f"{asset_name}.sha256"), None)
+        # Per-asset .sha256 wins if present, unless the release carries a
+        # signed SHA256SUMS: an unsigned sidecar must not outrank it.
+        names = {a["name"] for a in assets}
+        signed_sums = SUMS_BUNDLE_NAME in names and "SHA256SUMS" in names
+        sidecar = None if signed_sums else next(
+            (a for a in assets if a["name"] == f"{asset_name}.sha256"), None)
         # Otherwise the aggregate file
         if sidecar is None:
             sidecar = next(
-                (a for a in assets if a["name"] in ("SHA256SUMS", "checksums.txt", "SHA256SUMS.txt")),
-                None,
+                (a for a in assets if a["name"] == "SHA256SUMS"),
+                next((a for a in assets if a["name"] in ("checksums.txt", "SHA256SUMS.txt")), None),
             )
         if sidecar is None:
             return None, None
@@ -346,9 +390,11 @@ class Updater:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=30) as resp:
-                text = resp.read().decode("utf-8", errors="replace")
+                raw = resp.read()
         except (urllib.error.URLError, TimeoutError):
             return None, None
+        self._sums_bytes, self._sums_name = raw, sidecar["name"]
+        text = raw.decode("utf-8", errors="replace")
         # Parse "<hex>  <name>" lines and pick the row matching our asset
         for line in text.splitlines():
             line = line.strip()
@@ -363,23 +409,101 @@ class Updater:
                 return digest, sidecar["name"]
         return None, None
 
+    def _verify_sums_signature(self, tag: str) -> dict[str, Any]:
+        """Check the Sigstore signature of the checksum file just fetched.
+
+        Returns {"verified": True, ...} when the bundle proves SHA256SUMS
+        was signed by this repository's release workflow running for `tag`
+        (certificate issued by GitHub Actions' OIDC issuer),
+        {"verified": False, "failed": True, ...} when a bundle is present
+        and does not verify, and {"verified": False, "reason": ...} when it
+        could not be checked: no bundle on the release (older releases) or
+        the optional `sigstore` package is not installed.
+        """
+        def skipped(reason: str) -> dict[str, Any]:
+            return {"verified": False, "summary": f"signature: not verified ({reason})",
+                    "reason": reason}
+
+        if self._sums_bytes is None or self._sums_name != "SHA256SUMS":
+            return skipped("the release has no SHA256SUMS file")
+        info = self.list_assets(tag=tag)
+        assets = [] if "error" in info else (info.get("assets") or [])
+        bundle_asset = next((a for a in assets if a["name"] == SUMS_BUNDLE_NAME), None)
+        if bundle_asset is None:
+            return skipped(f"this release has no {SUMS_BUNDLE_NAME}; releases before signing was added do not")
+        try:
+            from sigstore.errors import Error as SigstoreError
+            from sigstore.models import Bundle
+            from sigstore.verify import Verifier, policy
+        except ImportError:
+            return skipped("the sigstore package is not installed; `pip install sigstore` to check signatures")
+        try:
+            req = urllib.request.Request(bundle_asset["download_url"], headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                bundle_raw = resp.read(MAX_BUNDLE_BYTES + 1)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            return skipped(f"could not download {SUMS_BUNDLE_NAME}: {e}")
+        identities = signer_identities(tag)
+        try:
+            if len(bundle_raw) > MAX_BUNDLE_BYTES:
+                raise ValueError("bundle is larger than 1 MB")
+            bundle = Bundle.from_json(bundle_raw)
+            Verifier.production().verify_artifact(
+                self._sums_bytes,
+                bundle,
+                policy.AnyOf([policy.Identity(identity=i, issuer=SIGNER_ISSUER) for i in identities]),
+            )
+        except (SigstoreError, ValueError) as e:
+            return {
+                "verified": False, "failed": True,
+                "summary": f"signature: FAILED ({e})",
+                "reason": str(e), "expected_identity": identities[0],
+                "expected_issuer": SIGNER_ISSUER,
+            }
+        except Exception as e:  # trust root download, clock, parser
+            return skipped(f"sigstore could not run the check: {type(e).__name__}: {e}")
+        return {
+            "verified": True,
+            "summary": f"signature: verified ({identities[0]})",
+            "identity": identities[0], "issuer": SIGNER_ISSUER,
+        }
+
     def apply(
         self,
         asset_name: str,
         tag: str | None = None,
         dest_dir: str | None = None,
         require_checksum: bool = True,
+        allow_downgrade: bool = False,
+        include_prerelease: bool = False,
     ) -> dict[str, Any]:
         """Download an asset to staging. Does NOT execute it.
+
+        allow_downgrade (default False): a tag older than the running
+        version is refused, so a prompt-injected or mistaken call cannot
+        stage a release with known, since-fixed vulnerabilities.
 
         require_checksum (default True): refuse to stage the asset unless a
         SHA-256 sidecar verifies. Missing sidecar is a hard fail under the
         default (v1.16.0+ publish policy). Set require_checksum=False only
         for an audited legacy release that never published checksums.
         """
-        info = self.list_assets(tag=tag)
+        if include_prerelease:
+            info = self.list_assets(tag=tag, include_prerelease=True)
+        else:
+            info = self.list_assets(tag=tag)
         if "error" in info:
             return info
+        if not allow_downgrade and _normalize(str(info["tag"])) < _normalize(__version__):
+            return {
+                "error": (
+                    f"Release {info['tag']} is older than the running version "
+                    f"{__version__} — refusing to stage a downgrade."
+                ),
+                "tag": info["tag"],
+                "current": __version__,
+                "hint": "Pass allow_downgrade=True only for a deliberate rollback.",
+            }
         asset = next((a for a in info["assets"] if a["name"] == asset_name), None)
         if not asset:
             return {
@@ -396,21 +520,51 @@ class Updater:
         dest_root = Path(dest_dir) if dest_dir else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SassyMCP" / "updates"
         dest_root.mkdir(parents=True, exist_ok=True)
         dest = dest_root / asset_name
+        # Download under a temporary name: the final name only ever holds a
+        # complete file that passed the checksum policy below.
+        part = dest_root / f"{asset_name}.part"
+
+        def _discard_part() -> None:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+
+        declared = asset.get("size_bytes")
+        if isinstance(declared, int) and not isinstance(declared, bool) and declared >= 0:
+            max_bytes = declared + DOWNLOAD_SIZE_SLACK
+        else:
+            max_bytes = MAX_DOWNLOAD_BYTES
 
         # Stream + hash in one pass so we never have to re-read the file.
         import hashlib
         hasher = hashlib.sha256()
+        received = 0
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
+            with urllib.request.urlopen(req, timeout=300) as resp, open(part, "wb") as fh:
                 while True:
                     chunk = resp.read(1 << 20)
                     if not chunk:
                         break
+                    received += len(chunk)
+                    if received > max_bytes:
+                        break
                     fh.write(chunk)
                     hasher.update(chunk)
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (OSError, http.client.HTTPException) as e:
+            # OSError covers URLError, TimeoutError and a mid-stream
+            # ConnectionResetError; HTTPException covers IncompleteRead.
+            _discard_part()
             return {"error": f"Download failed: {e}", "url": url}
+        if received > max_bytes:
+            _discard_part()
+            return {
+                "error": "Download exceeds the size the release declares — refusing to stage.",
+                "url": url,
+                "declared_size_bytes": declared,
+                "max_bytes": max_bytes,
+            }
         actual_sha256 = hasher.hexdigest()
 
         expected_sha256, sidecar_name = self._fetch_checksum(info["tag"], asset_name)
@@ -419,15 +573,29 @@ class Updater:
             "sha256_expected": expected_sha256,
             "sidecar": sidecar_name,
         }
+        # The checksum file is only as good as its origin: check who signed
+        # it before believing what it says.
+        signature = self._verify_sums_signature(info["tag"])
+        checksum_status["signature"] = signature["summary"]
+        if signature.get("failed"):
+            _discard_part()
+            return {
+                "error": "Signature check of SHA256SUMS failed — refusing to install.",
+                "tag": info["tag"],
+                "asset": asset_name,
+                "signature": signature,
+                "hint": (
+                    f"{SUMS_BUNDLE_NAME} does not prove that SHA256SUMS was "
+                    "signed by this project's release workflow for this "
+                    "tag. Do NOT run the asset."
+                ),
+            }
         if expected_sha256:
             if expected_sha256.lower() != actual_sha256.lower():
                 # Hard fail — refuse to return a run command for a tampered
                 # download. Delete the bad file so it can't be invoked
                 # accidentally.
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
+                _discard_part()
                 return {
                     "error": "Checksum mismatch — refusing to install.",
                     "tag": info["tag"],
@@ -446,10 +614,7 @@ class Updater:
         else:
             checksum_status["status"] = "no_sidecar_published"
             if require_checksum:
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
+                _discard_part()
                 return {
                     "error": (
                         "No SHA-256 sidecar published for this release — "
@@ -470,6 +635,12 @@ class Updater:
                 "require_checksum=False. Verify the download out-of-band "
                 "before running."
             )
+
+        try:
+            os.replace(part, dest)
+        except OSError as e:
+            _discard_part()
+            return {"error": f"Could not stage download: {e}", "url": url}
 
         name_lower = asset_name.lower()
         # Staging dir for extracted bundles (same on every host).
@@ -518,6 +689,7 @@ class Updater:
             # it keep working.
             "via_gated_url": False,
             "checksum": checksum_status,
+            "signature": checksum_status["signature"],
         }
 
 
@@ -528,14 +700,15 @@ def register(server) -> None:
     _frozen = getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
 
     @server.tool()
-    def sassy_update_check(force: bool = False) -> dict:
+    def sassy_update_check(force: bool = False, include_prerelease: bool = False) -> dict:
         """Check for a newer SassyMCP release across GitHub Releases and PyPI.
 
         Caches the result for 5 minutes; pass force=True to bypass the cache.
+        Prereleases are skipped unless include_prerelease=True.
         Returns the newest version found, source breakdown, and the upgrade
         command suited to the running install.
         """
-        return upd.check(force=force)
+        return upd.check(force=force, include_prerelease=include_prerelease)
 
     @server.tool()
     def sassy_update_list(tag: str | None = None) -> dict:
@@ -551,8 +724,19 @@ def register(server) -> None:
         return upd.changelog(tag=tag)
 
     @server.tool()
-    def sassy_update_apply(asset_name: str, tag: str | None = None, dest_dir: str | None = None) -> dict:
+    def sassy_update_apply(asset_name: str, tag: str | None = None, dest_dir: str | None = None,
+                           allow_downgrade: bool = False) -> dict:
         """Download an asset to staging. Returns the path + a run command.
+
+        A tag older than the running version is refused unless
+        allow_downgrade=True (deliberate rollback).
+
+        The SHA-256 in the release's SHA256SUMS must match. When the release
+        also carries SHA256SUMS.sigstore.json and the optional `sigstore`
+        package is installed, the signature is checked first (it must come
+        from this project's release workflow for that tag) and a bad one
+        refuses the download. Otherwise the result says
+        "signature: not verified (reason)".
 
         Does NOT execute the installer — the user runs the returned command
         when ready. Disabled in packaged/frozen builds so marketplace installs
@@ -569,7 +753,8 @@ def register(server) -> None:
                 ),
                 "runtime": "frozen",
             }
-        return upd.apply(asset_name=asset_name, tag=tag, dest_dir=dest_dir)
+        return upd.apply(asset_name=asset_name, tag=tag, dest_dir=dest_dir,
+                         allow_downgrade=allow_downgrade)
 
     server.updater = upd
     logger.info(

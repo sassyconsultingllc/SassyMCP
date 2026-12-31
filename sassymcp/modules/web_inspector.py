@@ -10,6 +10,7 @@ Falls back to urllib if httpx unavailable, Chrome CLI if playwright unavailable.
 """
 
 import asyncio
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,7 +19,54 @@ from typing import Any
 from sassymcp.modules._security import is_protected_path as _is_protected_path
 from sassymcp.modules._security import validate_path as _validate_path
 from sassymcp.modules._security import safe_async_client, safe_urlopen
-from sassymcp.modules._security import validate_url as _validate_url
+from sassymcp.modules._security import validate_url as _raw_validate_url
+
+# Response bodies are read through a byte cap: a multi-GB or endless body
+# must not be buffered whole just to look at its first few KB.
+_MAX_BODY_BYTES = 5_000_000
+
+
+def _validate_url(url: str, allow_private: bool = False) -> tuple[bool, str | None]:
+    """validate_url that refuses instead of raising on an unencodable host.
+
+    A DNS label over 63 characters makes the resolver's IDNA step raise
+    UnicodeError (a ValueError), which escaped the tool as a crash.
+    """
+    try:
+        return _raw_validate_url(url, allow_private=allow_private)
+    except (UnicodeError, ValueError) as e:
+        return False, f"Blocked: invalid hostname in URL ({e})"
+
+
+async def _get_capped(url: str, timeout: float, max_bytes: int = _MAX_BODY_BYTES):
+    """GET `url` with httpx, reading at most `max_bytes` of the body.
+
+    Returns (lower-cased headers, body bytes, truncated, encoding). Raises
+    ImportError when httpx is unavailable so callers keep their urllib
+    fallback.
+    """
+    import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
+    async with safe_async_client(follow_redirects=True, timeout=timeout) as client:
+        async with client.stream("GET", url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"}) as resp:
+            raw = bytearray()
+            truncated = False
+            async for chunk in resp.aiter_bytes():
+                room = max_bytes - len(raw)
+                if len(chunk) > room:
+                    raw += chunk[:room]
+                    truncated = True
+                    break
+                raw += chunk
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            encoding = resp.encoding or "utf-8"
+    return headers, bytes(raw), truncated, encoding
+
+
+def _decode(body: bytes, encoding: str) -> str:
+    try:
+        return body.decode(encoding, errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
 
 
 def _register_hooks():
@@ -203,7 +251,14 @@ def register(server):
             prot, reason = _is_protected_path(Path(save_path).absolute())
             if prot:
                 return {"error": f"Refused: save_path is protected ({reason})"}
-        save = save_path or str(Path(tempfile.gettempdir()) / "sassymcp_url_screenshot.png")
+        if save_path:
+            save = save_path
+        else:
+            # A unique file, created 0600 by mkstemp. The old fixed name in
+            # the shared temp dir let two calls overwrite each other and let
+            # another local user pre-plant a symlink at that path.
+            fd, save = tempfile.mkstemp(prefix="sassymcp_url_screenshot_", suffix=".png")
+            os.close(fd)
 
         try:
             from playwright.sync_api import sync_playwright
@@ -235,7 +290,7 @@ def register(server):
                 try:
                     # check=False: this is a probe — a non-zero exit just means
                     # "not this binary", handled by the except/continue below.
-                    subprocess.run([cp, "--version"], capture_output=True, timeout=5, check=False)
+                    subprocess.run([cp, "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
                     chrome = cp
                     break
                 except Exception: continue
@@ -244,8 +299,9 @@ def register(server):
             cmd = [chrome, "--headless", "--disable-gpu", "--no-sandbox", f"--window-size={width},{height}", f"--screenshot={save}", url]
             # check=False: headless Chrome can exit non-zero and still have
             # written the screenshot; success is decided by the file existing.
-            subprocess.run(cmd, capture_output=True, timeout=30, check=False)
-            if Path(save).exists():
+            subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+            # Size, not existence: the unique temp file already exists (empty).
+            if Path(save).exists() and Path(save).stat().st_size > 0:
                 from PIL import Image
                 img = Image.open(save)
                 buf = io.BytesIO()
@@ -263,11 +319,8 @@ def register(server):
         if not ok:
             return {"error": err}
         try:
-            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
-            async with safe_async_client(follow_redirects=True, timeout=15) as client:
-                resp = await client.get(url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"})
-                headers = {k.lower(): v for k, v in resp.headers.items()}
-                body = resp.text[:50000]
+            headers, raw, _trunc, enc = await _get_capped(url, 15, max_bytes=200_000)
+            body = _decode(raw, enc)[:50000]
         except ImportError:
             import urllib.request
             req = urllib.request.Request(url); req.add_header("User-Agent", "SassyMCP-WebInspector/1.0")
@@ -310,19 +363,18 @@ def register(server):
         if not ok:
             return {"error": err}
         try:
-            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
-            async with safe_async_client(follow_redirects=True, timeout=15) as client:
-                resp = await client.get(url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"})
-                body = resp.text
+            _hdrs, raw, truncated, enc = await _get_capped(url, 15)
+            body = _decode(raw, enc)
         except ImportError:
             import urllib.request
             req = urllib.request.Request(url); req.add_header("User-Agent", "SassyMCP-WebInspector/1.0")
 
             def _blocking_body() -> str:
                 with safe_urlopen(req, timeout=15) as r:
-                    return r.read().decode("utf-8", errors="replace")
+                    return r.read(_MAX_BODY_BYTES + 1).decode("utf-8", errors="replace")
 
             body = await asyncio.to_thread(_blocking_body)
+            truncated = len(body.encode("utf-8", errors="replace")) > _MAX_BODY_BYTES
 
         matches = re.findall(r'href=["\']([^"\']+)["\']', body, re.IGNORECASE)
         base_domain = urlparse(url).netloc.lower()
@@ -339,6 +391,8 @@ def register(server):
             else: links["external"].append(full)
         result = {"url": url, "total_links": len(links["internal"]) + len(links["external"]), "internal": len(links["internal"]), "external": len(links["external"]), "resources": len(links["resources"])}
         result["links"] = links["external"] if external_only else links
+        if truncated:
+            result["truncated"] = f"page exceeded {_MAX_BODY_BYTES} bytes; only the first part was scanned"
         return result
 
     @server.tool()
@@ -350,13 +404,9 @@ def register(server):
         if not ok:
             return {"error": err}
         try:
-            import httpx  # noqa: F401 - availability probe; client comes from safe_async_client
-            async with safe_async_client(follow_redirects=True, timeout=30) as client:
-                start = t.monotonic()
-                resp = await client.get(url, headers={"User-Agent": "SassyMCP-WebInspector/1.0"})
-                elapsed = t.monotonic() - start
-                headers = {k.lower(): v for k, v in resp.headers.items()}
-                body = resp.content
+            start = t.monotonic()
+            headers, body, truncated, _enc = await _get_capped(url, 30)
+            elapsed = t.monotonic() - start
         except ImportError:
             import urllib.request
             req = urllib.request.Request(url); req.add_header("User-Agent", "SassyMCP-WebInspector/1.0")
@@ -367,13 +417,17 @@ def register(server):
                 s = t.monotonic()
                 with safe_urlopen(req, timeout=30) as r:
                     hdrs = {k.lower(): v for k, v in r.headers.items()}
-                    payload = r.read()
+                    payload = r.read(_MAX_BODY_BYTES + 1)
                 return t.monotonic() - s, hdrs, payload
 
             elapsed, headers, body = await asyncio.to_thread(_blocking_timed)
+            truncated = len(body) > _MAX_BODY_BYTES
+            body = body[:_MAX_BODY_BYTES]
         return {
             "url": url, "response_time_ms": round(elapsed * 1000),
             "page_size_bytes": len(body), "page_size_kb": round(len(body) / 1024, 1),
+            # True when the body hit the read cap: sizes above are then a floor.
+            "size_truncated": truncated,
             "compressed": "content-encoding" in headers,
             "compression": headers.get("content-encoding", "none"),
             "cache_control": headers.get("cache-control", "none"),

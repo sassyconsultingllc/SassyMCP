@@ -74,7 +74,7 @@ def _pageant_running() -> bool:
         import subprocess
         out = subprocess.run(
             ["tasklist.exe", "/FI", "IMAGENAME eq pageant.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=2,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
             # check=False is REQUIRED here, not cosmetic: tasklist exits non-zero
             # when the filter matches nothing, which is the common case. check=True
             # would turn "pageant isn't running" into an exception.
@@ -86,8 +86,9 @@ def _pageant_running() -> bool:
 
 
 # Kept as module-level convenience reads (used by the diagnostic banner
-# below). The actual auth flow re-reads from os.environ on every call so
-# `sassy_env_set SSH_PASS=...` takes effect immediately without a restart.
+# below). The actual auth flow re-reads from os.environ on every call.
+# (SSH_* can no longer be changed through sassy_env_set: they select the
+# host commands run on, so they come from the server's own environment.)
 SSH_HOST = _env_ssh_host()
 SSH_USER = _env_ssh_user()
 SSH_PASS = _env_ssh_pass()
@@ -129,11 +130,92 @@ def _find_ssh_client() -> str:
 PLINK_PATH = _find_ssh_client()
 
 
+# Output kept per stream. Anything beyond is counted and discarded while the
+# pipe keeps being drained, so a chatty remote command can neither exhaust
+# memory nor block on a full pipe.
+_MAX_STREAM_BYTES = 1_000_000
+
+
+async def _reap(proc) -> None:
+    """Kill `proc` if it is still running and wait for it to exit."""
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except (TimeoutError, asyncio.CancelledError):
+        pass
+
+
+async def _communicate_capped(proc, stdin_payload: bytes | None, timeout: float):
+    """Bounded replacement for proc.communicate().
+
+    Drains stdout and stderr CONCURRENTLY (draining one to EOF first
+    deadlocks once the other fills its pipe) in raw chunks (readline()
+    raises on a line over 64 KB), keeps at most _MAX_STREAM_BYTES of each,
+    and puts the WHOLE exchange under `timeout`. The child is killed and
+    reaped on timeout, on cancellation and on any error.
+
+    Returns (stdout, stderr, dropped_stdout, dropped_stderr, timed_out);
+    on timeout the output captured so far is still returned.
+    """
+    bufs = [bytearray(), bytearray()]
+    dropped = [0, 0]
+
+    async def _drain(stream, i: int) -> None:
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                return
+            room = _MAX_STREAM_BYTES - len(bufs[i])
+            if room > 0:
+                bufs[i] += chunk[:room]
+            dropped[i] += max(0, len(chunk) - max(room, 0))
+
+    async def _feed() -> None:
+        if stdin_payload is None:
+            return
+        try:
+            proc.stdin.write(stdin_payload)
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    async def _all() -> None:
+        await asyncio.gather(_feed(), _drain(proc.stdout, 0), _drain(proc.stderr, 1))
+        await proc.wait()
+
+    timed_out = False
+    try:
+        await asyncio.wait_for(_all(), timeout=timeout)
+    except TimeoutError:
+        timed_out = True
+    finally:
+        await _reap(proc)
+    return bytes(bufs[0]), bytes(bufs[1]), dropped[0], dropped[1], timed_out
+
+
+def _bad_ssh_value(label: str, value: str) -> str | None:
+    """Error when an SSH_* value would be parsed by the client as an option.
+
+    The values come from the environment (and SSH_SESSION is placed where
+    the client expects the destination), so a value such as
+    `-oProxyCommand=...` would run a local command.
+    """
+    if value.startswith("-"):
+        return f"ERROR: {label} must not start with '-' (it would be read as an ssh option).\n"
+    if any(c.isspace() or ord(c) < 32 for c in value):
+        return f"ERROR: {label} must not contain whitespace or control characters.\n"
+    return None
+
+
 async def _ssh_exec_stream(cmd: str, timeout: int = 60):
     """Streaming generator for real-time SSH output via plink.
 
-    Reads SSH config from os.environ on every call so `sassy_env_set
-    SSH_PASS=...` takes effect immediately. Authentication mode is
+    Reads SSH config from os.environ on every call. Authentication mode is
     resolved in priority order: SSH_SESSION, SSH_KEY, Pageant,
     SSH_PASS-via-stdin.
     """
@@ -143,6 +225,12 @@ async def _ssh_exec_stream(cmd: str, timeout: int = 60):
     key = _env_ssh_key()
     password = _env_ssh_pass()
     pageant = _pageant_running()
+
+    for label, value in (("SSH_HOST", host), ("SSH_USER", user), ("SSH_SESSION", session)):
+        bad = _bad_ssh_value(label, value)
+        if bad:
+            yield bad
+            return
 
     # A saved PuTTY session carries its own host/user/key — host+user
     # become optional in that mode.
@@ -218,10 +306,11 @@ async def _ssh_exec_stream(cmd: str, timeout: int = 60):
                        "or switch to key auth (SSH_KEY).\n")
                 return
             child_env = {**os.environ, "SSHPASS": password}
-            full_cmd = [sshpass, "-e", *prefix, *common, target, cmd]
+            full_cmd = [sshpass, "-e", *prefix, *common, "--", target, cmd]
             auth_mode = "password-sshpass"
         else:
-            full_cmd = [*prefix, "-o", "BatchMode=yes", *common, target, cmd]
+            # "--" ends option parsing: the destination can never be an option.
+            full_cmd = [*prefix, "-o", "BatchMode=yes", *common, "--", target, cmd]
             auth_mode = "key" if key else (f"session:{session}" if session else "agent/default")
 
     try:
@@ -241,31 +330,21 @@ async def _ssh_exec_stream(cmd: str, timeout: int = 60):
 
     logger.debug(f"SSH connect via {auth_mode} to {user or '?'}@{host or '?'}")
 
-    if stdin_payload is not None:
-        try:
-            proc.stdin.write(stdin_payload)
-            await proc.stdin.drain()
-            proc.stdin.close()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+    stdout, stderr, dropped_out, dropped_err, timed_out = await _communicate_capped(
+        proc, stdin_payload, timeout)
 
-    async def stream_lines(stream):
-        while True:
-            line = await stream.readline()
-            if not line:
-                break
-            yield line.decode("utf-8", errors="replace").strip() + "\n"
-
-    async for line in stream_lines(proc.stdout):
-        yield line
-    async for line in stream_lines(proc.stderr):
-        yield f"STDERR: {line}"
-
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=timeout)
-    except TimeoutError:
-        proc.kill()
-        yield f"ERROR: Command timed out after {timeout}s\n"
+    for line in stdout.decode("utf-8", errors="replace").splitlines():
+        yield line.strip() + "\n"
+    if dropped_out:
+        yield (f"[stdout truncated: {dropped_out} bytes beyond the "
+               f"{_MAX_STREAM_BYTES}-byte cap were dropped]\n")
+    for line in stderr.decode("utf-8", errors="replace").splitlines():
+        yield f"STDERR: {line.strip()}\n"
+    if dropped_err:
+        yield (f"[stderr truncated: {dropped_err} bytes beyond the "
+               f"{_MAX_STREAM_BYTES}-byte cap were dropped]\n")
+    if timed_out:
+        yield f"ERROR: Command timed out after {timeout}s (process killed)\n"
 
 
 def register(server):

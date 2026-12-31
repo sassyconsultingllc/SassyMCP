@@ -11,6 +11,147 @@ facing surfaces.
 
 ## [Unreleased]
 
+### Added: work without taking over the mouse
+
+- **Separate desktop (Linux):** `sassymcp desktop enable` gives GUI tools a
+  virtual screen with its own pointer, keyboard, clipboard and D-Bus session.
+  Watch it with `sassymcp desktop view`. No network port is opened. If it
+  cannot start, GUI tools refuse; they never fall back to the real desktop.
+- **Separate browser (Windows, macOS, Linux):** ten `sassy_browser_*` tools
+  drive Chrome, Chromium, Brave or Edge over a private pipe, with their own
+  profile. Private addresses are blocked on every navigation, redirects and
+  links included. File tools cannot read the profile.
+- `sassy_desktop_status` says which desktop the GUI tools act on.
+
+- Five more browser tools: `sassy_browser_nav` (back, forward, reload),
+  `sassy_browser_scroll`, `sassy_browser_hover`, `sassy_browser_wait` and
+  `sassy_browser_downloads`. Click and press can answer a page's prompt.
+- Desktop input: `sassy_mouse_move`, `sassy_scroll` and `sassy_drag`.
+- **Sassy Browser link:** thirteen `sassy_sbrowser_*` tools drive the Sassy
+  Browser the user already has open, with its tabs and signed-in session, over
+  the browser's own MCP socket on `127.0.0.1:9998`: open, snapshot, text,
+  find, click, type, press, scroll, screenshot, tabs, info, foreman_status
+  and stop. Standard library only (`sassymcp/_sbwire.py`: a WebSocket client
+  and a bincode codec checked against bytes from the browser's Rust encoder).
+  The browser's token is read from its own file and never returned or logged.
+  Privileged browser commands (script, local files, cookies, vault, history,
+  extensions) are not exposed. New settings `sbrowser.host`, `sbrowser.port`,
+  `sbrowser.tokenFile` and `sbrowser.allowRemote` cannot be changed through
+  `sassy_set_config`. Run against a live
+  Sassy Browser window on Linux.
+- **Safer handshake with Sassy Browser:** with a browser that writes
+  `mcp_endpoint.json`, SassyMCP makes it prove that it holds the token before
+  anything else, and never sends the token. Once a browser has done so,
+  SassyMCP does not fall back to sending it. The browser's port is read from
+  that file while `sbrowser.port` is at its default. SassyMCP keeps its own
+  key for this in `sbrowser_client.key`, which file tools cannot open.
+  An address that is not this computer needs this handshake.
+
+### Security
+
+- **Shell checks:** delete commands are seen behind `sudo`, `env`, a path,
+  parentheses, `find -delete` and inside `bash -c`; `allow_pattern` can no
+  longer waive them. The block list matches at command position, so
+  `git log --pretty=format:` and `ruff format` work, while `rm -fr /`,
+  `wipefs` and `poweroff` are now caught. Piping into a shell is refused.
+- **ssh option guard:** quoted or `=`-prefixed keywords, options hidden in
+  variables, `scp -S`, `sftp -D`, `rsync -e`, `core.sshCommand`, `GIT_SSH`
+  and `ext::` are refused.
+- **A session cannot loosen its own limits:** `sassy_set_config` refuses
+  `permission.*`, `interceptor.*`, `http.*`, `panel.*` and `auth.*`, and
+  `sassy_panel` no longer returns the panel token.
+- **Refusals from the offline gate and the rate limiter were ignored** and
+  the tool ran anyway. They now stop the call.
+- **File tools:** archive tools get the same path checks as the file tools,
+  and copy, move, zip, tar and safe-delete refuse a folder that holds
+  credentials. The OAuth store, TLS key, config and audit files in the
+  SassyMCP home cannot be read by file tools.
+- **Browser:** the private-address block now covers every request type and
+  cross-site frames; upload resolves `~` before its checks; downloads never
+  overwrite; page text is returned apart from the server's own notes.
+- **Phone tools:** text, key and package arguments can no longer run device
+  shell commands; an unreadable screen blocks instead of passing.
+- **Secrets in the audit log** are masked by value shape and header name,
+  not only by argument name.
+- **No token, no open port:** the server exits if it cannot create its
+  token while bound to a non-loopback address.
+- **Control panel:** content security policy, Host and cross-site checks;
+  the token leaves the address bar after the first load.
+
+### Changed
+
+**Upgrading: read these four before you update.**
+
+- **Token scopes are now enforced (HTTP only).** A token needs `write` for
+  tools that change things and `admin` for `sassy_shell`, sessions,
+  `sassy_linux_exec`, `sassy_launch_exe`, process kill, registry and
+  environment writes, updates and SassyMCP's own settings and tokens.
+  *A token created with `read,write` (the default of
+  `sassy_setup_generate_token`) can no longer run shell commands.* The
+  refusal names the missing scope, and the server logs the affected tokens
+  at startup. To restore access: `sassymcp generate-token --client-id <name>
+  --scopes read,write,admin` (replaces that client's token), or set
+  `"auth.enforceScopes": false` in `config.json`. Not affected: stdio, the
+  `SASSYMCP_AUTH_TOKEN` env token, the bootstrap `default` token, and
+  `tokens.json` entries with no `scopes` field. OAuth clients get
+  `read write` unless they register for `admin`; the consent page says what
+  each permission allows and has a "Give full access" box, off by default,
+  for your own clients. *An OAuth client that needs shell must sign in again
+  after the upgrade, with that box ticked.* See SECURITY.md, "Token scopes".
+- **`sassy_permission` asks for `confirm='YES'` on every loosening change:**
+  any mode change away from strict (strict, confirm, sandbox, bypass is
+  least to most permissive), allow and ask rules, and removing the last
+  sandbox root. Deny rules and moves toward strict need none.
+- **`sassy_set_config("allowedDirectories", ...)` can only narrow the
+  list.** Emptying it or adding a directory outside it is refused; do that
+  in the Control Panel or `config.json`.
+- **`sftp -b` is refused** by the ssh option guard (a batch file can run
+  local commands with `!`). `sudo -u x GIT_SSH=... git` and the same after
+  `doas` or `env` options are now caught.
+
+Also changed:
+
+- **Releases are signed.** `SHA256SUMS` now covers every release file
+  (the wheel and sdist included) and is signed with Sigstore by the release
+  workflow; each file also has a GitHub build provenance attestation.
+  `sassy_update_apply` checks the signature when the optional `sigstore`
+  package is installed and otherwise reports `signature: not verified
+  (reason)`. PyPI uploads the same files that were signed, and only after
+  the tests and every build pass. Commands: docs/RELEASE-PROVENANCE.md.
+- **OAuth proxy Worker (`sassymcp-oauth`):** `PRE_AUTH_SECRET` must be at
+  least 24 characters or every route answers 500. Wrong-secret attempts back
+  off per address and lock out; registrations are capped per address;
+  unapproved clients expire in a day; refresh tokens end 90 days after the
+  first sign-in; `/revoke` is available; changing the secret revokes every
+  token. *Deploying this version signs every connected client out once.*
+- **Billing Worker (`sassymcp-billing`):** a repeated or replayed webhook
+  can no longer undo a later revocation; `inactive` keys are no longer
+  treated as revoked; a full refund revokes the keys of that order
+  (subscribe the webhook to `license_key_created`); partial refunds do not.
+- One version everywhere: `scripts/stamp_version.py` copies the version from
+  `sassymcp/__init__.py` into `server.json`, the MCPB manifest, the VS Code
+  extension, `installer.wxs` and the README, and a test fails when they
+  differ.
+- `sassy_zip` and `sassy_tar` refuse credential folders (they used to warn).
+- `sassy_env_set` refuses `SSH_*`, `PATH`, `LD_*`, `PYTHON*` and
+  `SASSYMCP_*`.
+- `sassy_processes` and `sassy_state_get` return objects; both failed output
+  validation before.
+- A licence is kept when the licence service is down; only a clear
+  inactive, expired or disabled answer removes it.
+- Updates download to a `.part` file, refuse downgrades and skip
+  prereleases unless asked.
+- Installer keeps timestamped backups, edits JSONC configs without losing
+  comments, and `--uninstall` removes the skill files it added.
+- stdio: child processes no longer inherit the protocol pipe (POSIX).
+
+### Fixed
+
+- **Linux: one GUI tool call could end the server** when Python has no
+  `tkinter`, because `mouseinfo` calls `sys.exit()` on import.
+- **Linux: `window_title` never found a window** in the capture, OCR, watch
+  and diff tools; it was only implemented for Windows.
+
 ## [1.21.2] — 2026-12-22 — Security hardening, Apache-2.0, fixes for shipped binaries
 
 ### Fixed: prebuilt binaries and concurrency

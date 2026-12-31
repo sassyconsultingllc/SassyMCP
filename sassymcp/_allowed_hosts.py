@@ -174,7 +174,25 @@ def matches_suffix_wildcard(host: str, entry: str) -> bool:
 # In-memory only (gone on restart; re-provisioned on the next request).
 # Kept separate from the file so a wildcard rule never silently writes
 # concrete hosts to disk.
-_provisioned: set[str] = set()
+#
+# Insertion-ordered and capped: provisioning happens on unauthenticated
+# requests, so without a cap anyone who can reach the port could grow the
+# allowlist (and the per-request membership checks) without bound by
+# sending Host headers under the wildcard. The oldest hosts are evicted;
+# an evicted host that is still in use is simply provisioned again.
+_provisioned: dict[str, None] = {}
+_MAX_PROVISIONED_HOSTS = 64
+
+
+def _evict_provisioned(settings) -> None:
+    """Drop the oldest provisioned hosts beyond the cap (two forms each)."""
+    while len(_provisioned) > 2 * _MAX_PROVISIONED_HOSTS:
+        oldest = next(iter(_provisioned))
+        del _provisioned[oldest]
+        try:
+            settings.allowed_hosts.remove(oldest)
+        except ValueError:
+            pass
 
 
 def provision_for_host(host_header: str | None, settings) -> bool:
@@ -204,7 +222,8 @@ def provision_for_host(host_header: str | None, settings) -> bool:
                 for form in (host, f"{host}:*"):
                     if form not in current:
                         settings.allowed_hosts.append(form)
-                        _provisioned.add(form)
+                        _provisioned[form] = None
+                _evict_provisioned(settings)
                 logger.info(
                     f"allowed_hosts: provisioned {host} via wildcard {entry}"
                 )
@@ -377,6 +396,12 @@ def sync_to_settings(settings) -> bool:
         current = list(settings.allowed_hosts)
     except Exception:
         return False
+    # A provisioned host lives only as long as a wildcard that admits it:
+    # after `deny-host '*.suffix'` its concrete hosts must go too.
+    for form in list(_provisioned):
+        bare = form[:-2] if form.endswith(":*") else form
+        if not any(matches_suffix_wildcard(bare, entry) for entry in effective):
+            del _provisioned[form]
     target = list(effective)
     for h in sorted(_provisioned):
         if h not in target:

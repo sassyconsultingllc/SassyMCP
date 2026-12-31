@@ -55,6 +55,7 @@ logger = logging.getLogger("sassymcp.auth")
 from sassymcp._paths import TOKENS_FILE as _TOKENS_FILE
 
 _MIN_TOKEN_LENGTH = 16
+_FULL_SCOPES = ("read", "write", "admin")
 _MAX_TOKEN_LENGTH = 512
 
 # Tokens are restricted to the URL-safe base64 alphabet (RFC 4648 §5):
@@ -260,6 +261,41 @@ class SassyTokenVerifier(TokenVerifier):
     def _load_tokens(self):
         self._token_map = self._read_token_map()
         logger.info(f"Loaded {len(self._token_map)} scoped token(s)")
+        self._warn_limited_tokens()
+
+    def limited_tokens(self) -> dict[str, list[str]]:
+        """client_id -> scopes for unexpired file tokens without `admin`."""
+        now = int(time.time())
+        out: dict[str, list[str]] = {}
+        for entry in self._token_map.values():
+            if entry.get("expires_at") and entry["expires_at"] < now:
+                continue
+            scopes = entry.get("scopes")
+            scopes = [str(s) for s in scopes] if isinstance(scopes, list) else []
+            if "admin" not in scopes:
+                out[str(entry["client_id"])] = scopes
+        return out
+
+    def _warn_limited_tokens(self):
+        """Startup notice: scopes are enforced, so say who is affected."""
+        limited = self.limited_tokens()
+        if not limited:
+            return
+        from sassymcp._scopes import enforced, mint_command
+
+        if not enforced():
+            return
+
+        names = "; ".join(
+            f"{cid} ({','.join(sc) or 'no scopes'})" for cid, sc in sorted(limited.items())
+        )
+        logger.warning(
+            "Token scopes are enforced. These tokens do not have 'admin' and "
+            "cannot call sassy_shell, sessions or settings tools (tokens "
+            f"without 'write' can only read): {names}. To give one full "
+            f"access run `{mint_command('<client_id>')}`; to switch the "
+            'check off set "auth.enforceScopes": false in config.json.'
+        )
 
     def _read_token_map(self) -> dict[str, dict]:
         """Parse tokens.json into a fresh hash-keyed map."""
@@ -275,7 +311,15 @@ class SassyTokenVerifier(TokenVerifier):
         except (json.JSONDecodeError, OSError) as e:
             raise ValueError(f"Failed to parse tokens.json: {e}") from e
 
+        # Valid JSON of the wrong shape (a list, a string, a non-list
+        # "tokens") used to raise AttributeError out of the reload path.
+        if not isinstance(data, dict) or not isinstance(data.get("tokens", []), list):
+            raise ValueError("tokens.json is corrupt: expected an object with a \"tokens\" list")
+
         for entry in data.get("tokens", []):
+            if not isinstance(entry, dict):
+                logger.warning("Skipping non-object entry in tokens.json")
+                continue
             tok = entry.get("token", "")
             if not _token_format_valid(tok):
                 logger.warning(f"Skipping invalid token for client {entry.get('client_id', '?')}")
@@ -293,7 +337,9 @@ class SassyTokenVerifier(TokenVerifier):
             token_map[token_hash] = {
                 "raw_token": tok,  # needed for hmac comparison
                 "client_id": entry.get("client_id", "unknown"),
-                "scopes": entry.get("scopes", []),
+                # No "scopes" field at all = written before scopes were
+                # enforced (or by hand): full access, as it always had.
+                "scopes": entry["scopes"] if "scopes" in entry else list(_FULL_SCOPES),
                 "expires_at": expires_at,
                 # OAuth grant tag (if any) so grant rotation/revocation can
                 # sweep the access tokens that belong to it.

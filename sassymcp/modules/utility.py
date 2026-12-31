@@ -10,18 +10,33 @@ import asyncio
 import difflib
 import json
 import os
+import re
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from sassymcp import _platform
 from sassymcp.modules import audit as _audit
+from sassymcp.modules.fileops import (
+    _check_path,
+    _check_write_path,
+    _refuse_sensitive_tree,
+)
 from sassymcp.modules._security import (
     safe_async_client,
     safe_urlopen,
     is_sensitive_read_path,
-    validate_url as _validate_url,
+    validate_url as _raw_validate_url,
 )
+
+
+def _validate_url(url: str, allow_private: bool = False) -> tuple[bool, str | None]:
+    """validate_url that refuses instead of raising on an unencodable host
+    (a DNS label over 63 characters makes the resolver raise UnicodeError)."""
+    try:
+        return _raw_validate_url(url, allow_private=allow_private)
+    except (UnicodeError, ValueError) as e:
+        return False, f"Blocked: invalid hostname in URL ({e})"
 
 
 # ── Sensitive-read safety floor ─────────────────────────────────────
@@ -90,30 +105,103 @@ def _refuse_sensitive_read(tool_name: str, path: str) -> str | None:
     return f"Refused: will not read {label} ({path}): {reason}"
 
 
-def _warn_sensitive_archive(tool_name: str, archive_path: str,
-                            member_paths: list) -> str | None:
-    """Warn+log when an archive includes sensitive-read denylist members.
+def _archive_source_error(tool_name: str, source: str) -> str | None:
+    """Read-side checks for an archive source; error string or None.
 
-    Unlike content reads, archive creation is NOT refused: blocking
-    whole-directory archives would break legitimate full-directory
-    backups. Members matching is_sensitive_read_path() are audit-logged
-    (event 'sensitive_archive_warned') and the caller includes a
-    'warning' field in its result. Returns the client-facing warning
-    string, or None when no member matched. Must never crash a tool.
+    Same floor as the file tools: the source must pass the path policy and
+    must not be, or contain, credential material. Packing ~/.ssh (or ~) into
+    an archive is a read of every key in it, so it is refused, naming the
+    first offending member.
     """
-    try:
-        matched = [str(m) for m in member_paths if is_sensitive_read_path(m)[0]]
-    except Exception as e:  # the floor must never crash a tool
-        _audit.log_intercept(tool_name, "sensitive_archive_check_error",
-                             str(archive_path), [str(archive_path)], [repr(e)])
-        return None
-    if not matched:
-        return None
-    _audit.log_intercept(tool_name, "sensitive_archive_warned",
-                         str(archive_path), matched,
-                         [f"{len(matched)} sensitive member(s) included in archive"])
-    return ("Warning: archive includes {} sensitive path(s) matching the "
-            "sensitive-read denylist: {}".format(len(matched), ", ".join(matched)))
+    refusal = _refuse_sensitive_read(tool_name, source)
+    if refusal:
+        return refusal
+    err = _check_path(source)
+    if err:
+        return f"Error: {err}"
+    return _refuse_sensitive_tree(tool_name, source)
+
+
+def _extract_target_error(tool_name: str, destination: str, members) -> str | None:
+    """Write-side checks for an extraction; error string or None.
+
+    The destination and EVERY member's resolved target must pass the same
+    write check sassy_write_file uses, and no member may escape the
+    destination. Without the per-member check, extracting into ~ could
+    create ~/.ssh/authorized_keys even though ~ itself is writable.
+    """
+    err = _check_write_path(destination)
+    if err:
+        return f"Error: {err}"
+    dest_resolved = os.path.realpath(destination)
+    for member in members:
+        member_path = os.path.realpath(os.path.join(destination, member))
+        # Compare with os.path.commonpath(), NOT a bare str.startswith():
+        # a sibling-prefix collision (destination /tmp/x, member
+        # ../xevil/pwned -> /tmp/xevil/pwned) passes a startswith check
+        # while still escaping the destination.
+        try:
+            inside = os.path.commonpath([dest_resolved, member_path]) == dest_resolved
+        except ValueError:
+            inside = False  # e.g. different drive letters on Windows
+        if not inside:
+            return f"Zip-slip detected: {member} escapes destination"
+        err = _check_write_path(member_path)
+        if err:
+            _audit.log_intercept(tool_name, "extract_member_refused",
+                                 str(destination), [member_path], [err])
+            return f"Refused: archive member {member!r} would be written to {member_path}: {err}"
+    return None
+
+
+# ── Environment variable guards ─────────────────────────────────────
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Names a tool caller must not be able to change in the server process:
+# they select the code other tools execute (PATH, loader and interpreter
+# hooks, the ssh command git runs), where SassyMCP keeps its state and
+# policy, or the SSH target/credentials sassy_linux_exec connects with.
+_ENV_SET_DENY_EXACT = frozenset({"PATH", "HOME"})
+_ENV_SET_DENY_PREFIXES = ("SSH_", "GIT_SSH", "LD_", "DYLD_", "PYTHON", "SASSYMCP_")
+
+_ENV_SECRET_SUBSTRINGS = ("token", "key", "secret", "password", "passwd",
+                          "api", "credential")
+# Short markers match whole underscore-separated words only, so PATH,
+# AUTHOR or COMPATIBLE are not masked while GH_PAT / DB_PASS / X_AUTH are.
+_ENV_SECRET_WORDS = frozenset({"pass", "pwd", "pat", "auth"})
+_URL_USERINFO_RE = re.compile(r"(://[^/@\s:]*):[^/@\s]*@")
+
+
+def _env_set_refusal(name: str) -> str | None:
+    if not isinstance(name, str) or not _ENV_NAME_RE.match(name):
+        return ("invalid environment variable name: use letters, digits and "
+                "underscore, not starting with a digit")
+    upper = name.upper()
+    if upper in _ENV_SET_DENY_EXACT or upper.startswith(_ENV_SET_DENY_PREFIXES):
+        return (f"refused: {name} controls what the server executes, where it "
+                "keeps its state, or its SSH target, and cannot be changed by a "
+                "tool call. Set it in the environment the server is started with.")
+    return None
+
+
+def _env_name_is_secret(name: str) -> bool:
+    lowered = name.lower()
+    if any(s in lowered for s in _ENV_SECRET_SUBSTRINGS):
+        return True
+    return any(w in _ENV_SECRET_WORDS for w in re.split(r"[^a-z0-9]+", lowered))
+
+
+def _mask_env_value(name: str, val: str) -> tuple[str, bool]:
+    """(display value, was_masked). Secret-looking names are masked whole;
+    any other value only has `://user:password@` credentials blanked."""
+    if _env_name_is_secret(name):
+        return (val[:4] + "..." + val[-4:] if len(val) > 12 else "****"), True
+    scrubbed = _URL_USERINFO_RE.sub(r"\1:****@", val)
+    return scrubbed, scrubbed != val
+
+
+_MAX_HTTP_BODY_BYTES = 5_000_000
+_MAX_DIFF_BYTES = 5_000_000
 
 
 def register(server):
@@ -126,13 +214,11 @@ def register(server):
         val = os.environ.get(name)
         if val is None:
             return {"error": f"'{name}' not set"}
-        # Mask anything that looks like a token/key (show first 4 + last 4 chars)
-        if any(kw in name.lower() for kw in ("token", "key", "secret", "password", "api")):
-            if len(val) > 12:
-                masked = val[:4] + "..." + val[-4:]
-            else:
-                masked = "****"
-            return {"name": name, "value": masked, "note": "masked for security, full value available to tools"}
+        # Mask anything that looks like a token/key (show first 4 + last 4
+        # chars), and credentials embedded in a URL value.
+        shown, masked = _mask_env_value(name, val)
+        if masked:
+            return {"name": name, "value": shown, "note": "masked for security, full value available to tools"}
         return {"name": name, "value": val}
 
     @server.tool()
@@ -141,23 +227,35 @@ def register(server):
 
         Persists for the lifetime of the server. Does NOT modify system env.
         For permanent changes, use the registry or system settings.
+
+        Refused for names that steer what the server executes or where it
+        keeps its state: PATH, HOME, SSH_*, GIT_SSH*, LD_*, DYLD_*, PYTHON*,
+        SASSYMCP_*. Names must match [A-Za-z_][A-Za-z0-9_]*.
         """
-        os.environ[name] = value
+        refusal = _env_set_refusal(name)
+        if refusal:
+            _audit.log_intercept("sassy_env_set", "env_set_refused",
+                                 str(name), [str(name)], [refusal])
+            return {"error": refusal}
+        try:
+            os.environ[name] = value
+        except (ValueError, TypeError) as e:
+            return {"error": f"could not set {name}: {e}"}
         return {"set": name, "scope": "process", "note": "Effective until server restart"}
 
     @server.tool()
     def sassy_env_list(filter_str: str = "") -> dict[str, Any]:
         """List environment variables. Optional filter by name substring.
         Sensitive values (tokens, keys, secrets) are masked."""
-        sensitive = ("token", "key", "secret", "password", "api", "credential")
         results = {}
         for k, v in sorted(os.environ.items()):
             if filter_str and filter_str.lower() not in k.lower():
                 continue
-            if any(s in k.lower() for s in sensitive):
-                results[k] = v[:4] + "..." + v[-4:] if len(v) > 12 else "****"
+            shown, masked = _mask_env_value(k, v)
+            if masked and _env_name_is_secret(k):
+                results[k] = shown
             else:
-                results[k] = v[:200] + "..." if len(v) > 200 else v
+                results[k] = shown[:200] + "..." if len(shown) > 200 else shown
         return {"count": len(results), "variables": results}
 
     # ── Windows Toast Notifications ───────────────────────────────────
@@ -193,8 +291,10 @@ def register(server):
                 return {"status": "failed",
                                    "error": "No notifier found (install libnotify / notify-send)."}
             try:
+                from sassymcp import _desktop
                 proc = await asyncio.create_subprocess_exec(
-                    *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    # The user's own session, not the isolated desktop.
+                    *argv, env=_desktop.host_env(), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                 _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
                 if proc.returncode == 0:
                     return {"status": "sent", "method": method, "title": title}
@@ -203,6 +303,7 @@ def register(server):
             except TimeoutError:
                 try:
                     proc.kill()
+                    await proc.wait()
                 except Exception:
                     pass
                 return {"status": "failed", "method": method, "error": "timed out"}
@@ -226,7 +327,7 @@ def register(server):
         # Try BurntToast first (most capable)
         ps_bt = "New-BurntToastNotification -Text $env:SASSYMCP_TOAST_TITLE, $env:SASSYMCP_TOAST_MESSAGE"
         proc = await asyncio.create_subprocess_exec(
-            "powershell.exe", "-NoProfile", "-Command", ps_bt, env=toast_env,
+            "powershell.exe", "-NoProfile", "-Command", ps_bt, env=toast_env, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
@@ -235,6 +336,7 @@ def register(server):
         except TimeoutError:
             try:
                 proc.kill()
+                await proc.wait()
             except Exception:
                 pass
 
@@ -255,7 +357,7 @@ def register(server):
             "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('SassyMCP').Show($toast)"
         )
         proc2 = await asyncio.create_subprocess_exec(
-            "powershell.exe", "-NoProfile", "-Command", ps_net, env=toast_env,
+            "powershell.exe", "-NoProfile", "-Command", ps_net, env=toast_env, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             _, _stderr2 = await asyncio.wait_for(proc2.communicate(), timeout=10)
@@ -264,12 +366,13 @@ def register(server):
         except TimeoutError:
             try:
                 proc2.kill()
+                await proc2.wait()
             except Exception:
                 pass
 
         # Last resort: msg.exe to console
         proc3 = await asyncio.create_subprocess_exec(
-            "msg.exe", "*", f"{title}: {message}",
+            "msg.exe", "*", f"{title}: {message}", stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             await asyncio.wait_for(proc3.communicate(), timeout=5)
@@ -277,6 +380,7 @@ def register(server):
         except TimeoutError:
             try:
                 proc3.kill()
+                await proc3.wait()
             except Exception:
                 pass
             return {"status": "failed", "error": "All notification methods failed"}
@@ -291,17 +395,24 @@ def register(server):
         output: output zip path (defaults to source + .zip)
         compression: deflated (default), stored (no compression), bzip2, lzma
 
-        Sensitive members are NOT blocked (full-directory backups must keep
-        working): if any archived file matches the sensitive-read denylist
-        (SSH keys, credential stores, ...), the archive is still created but
-        the result carries a 'warning' field and the event is audit-logged.
+        Archiving is a read of every file packed, so the source gets the
+        same checks as the file tools: a source that is, or contains,
+        credential material on the sensitive-read denylist (SSH keys,
+        credential stores, ...) is refused, naming the first such member.
+        The output path gets the same write check as sassy_write_file.
         """
+        err = _archive_source_error("sassy_zip", source)
+        if err:
+            return {"error": err}
         p = Path(source)
         if not p.exists():
             return {"error": f"{source} does not exist"}
 
         if not output:
             output = str(p.with_suffix(".zip")) if p.is_file() else str(p) + ".zip"
+        err = _check_write_path(output)
+        if err:
+            return {"error": f"Error: {err}"}
 
         comp_map = {
             "deflated": zipfile.ZIP_DEFLATED,
@@ -313,22 +424,25 @@ def register(server):
 
         count = 0
         total_size = 0
-        member_paths: list[str] = []
-        with zipfile.ZipFile(output, "w", compression=comp) as zf:
-            if p.is_file():
-                zf.write(p, p.name)
-                count = 1
-                total_size = p.stat().st_size
-                member_paths.append(str(p))
-            else:
-                for root, dirs, files in os.walk(p):
-                    for f in files:
-                        fp = Path(root) / f
-                        arcname = fp.relative_to(p)
-                        zf.write(fp, arcname)
-                        count += 1
-                        total_size += fp.stat().st_size
-                        member_paths.append(str(fp))
+        try:
+            with zipfile.ZipFile(output, "w", compression=comp) as zf:
+                if p.is_file():
+                    zf.write(p, p.name)
+                    count = 1
+                    total_size = p.stat().st_size
+                else:
+                    out_real = os.path.realpath(output)
+                    for root, dirs, files in os.walk(p):
+                        for f in files:
+                            fp = Path(root) / f
+                            if os.path.realpath(fp) == out_real:
+                                continue  # the archive itself, when written inside source
+                            arcname = fp.relative_to(p)
+                            zf.write(fp, arcname)
+                            count += 1
+                            total_size += fp.stat().st_size
+        except OSError as e:
+            return {"error": f"could not create {output}: {e}"}
 
         zip_size = Path(output).stat().st_size
         ratio = round((1 - zip_size / max(total_size, 1)) * 100, 1)
@@ -339,13 +453,6 @@ def register(server):
             "zip_bytes": zip_size,
             "compression_ratio": f"{ratio}%",
         }
-        # Warn+log (do NOT refuse): members matching the sensitive-read
-        # denylist are still archived so legitimate full-directory backups
-        # keep working, but the inclusion is flagged to the caller and
-        # audit-logged.
-        warning = _warn_sensitive_archive("sassy_zip", output, member_paths)
-        if warning:
-            result["warning"] = warning
         return result
 
     @server.tool()
@@ -355,7 +462,15 @@ def register(server):
         archive: path to .zip file
         destination: extract to this directory (defaults to archive parent)
         password: for encrypted zips
+
+        Extraction is a write: the destination and every member's target get
+        the same check as sassy_write_file, so nothing can be unpacked into
+        a credential store (~/.ssh, ...) or a protected root (the SassyMCP
+        home and source tree).
         """
+        err = _refuse_sensitive_read("sassy_unzip", archive) or _check_path(archive)
+        if err:
+            return {"error": err}
         p = Path(archive)
         if not p.exists():
             return {"error": f"{archive} does not exist"}
@@ -365,21 +480,12 @@ def register(server):
 
         try:
             pwd = password.encode() if password else None
-            dest_resolved = os.path.realpath(destination)
             with zipfile.ZipFile(p, "r") as zf:
-                # Zip-slip protection: validate all entry paths before
-                # extraction. Compare with os.path.commonpath(), NOT a bare
-                # str.startswith(): a sibling-prefix collision (destination
-                # /tmp/x, member ../xevil/pwned -> /tmp/xevil/pwned) passes
-                # a startswith check while still escaping the destination.
-                for member in zf.namelist():
-                    member_path = os.path.realpath(os.path.join(destination, member))
-                    try:
-                        inside = os.path.commonpath([dest_resolved, member_path]) == dest_resolved
-                    except ValueError:
-                        inside = False  # e.g. different drive letters on Windows
-                    if not inside:
-                        return {"error": f"Zip-slip detected: {member} escapes destination"}
+                # Zip-slip + write-policy check on every entry BEFORE any
+                # byte is extracted.
+                err = _extract_target_error("sassy_unzip", destination, zf.namelist())
+                if err:
+                    return {"error": err}
                 zf.extractall(destination, pwd=pwd)
                 names = zf.namelist()
             return {
@@ -394,13 +500,15 @@ def register(server):
     def sassy_tar(source: str, output: str = "", compress: str = "gz") -> dict[str, Any]:
         """Create a tar archive. compress: gz, bz2, xz, or none.
 
-        Sensitive members are NOT blocked (full-directory backups must keep
-        working): if any archived file matches the sensitive-read denylist
-        (SSH keys, credential stores, ...), the archive is still created but
-        the result carries a 'warning' field and the event is audit-logged.
+        Same checks as sassy_zip: a source that is, or contains, credential
+        material on the sensitive-read denylist is refused (naming the first
+        such member), and the output path gets the write check.
         """
         import tarfile
 
+        err = _archive_source_error("sassy_tar", source)
+        if err:
+            return {"error": err}
         p = Path(source)
         if not p.exists():
             return {"error": f"{source} does not exist"}
@@ -413,9 +521,11 @@ def register(server):
 
         if not output:
             output = str(p) + ext_map[compress]
+        err = _check_write_path(output)
+        if err:
+            return {"error": f"Error: {err}"}
 
-        # Collect member paths for the sensitive-member scan. count matches
-        # the previous walk-based tally (files only, directories excluded).
+        # count is files only, directories excluded.
         member_paths: list[str] = []
         if p.is_dir():
             for root, _dirs, files in os.walk(p):
@@ -425,28 +535,35 @@ def register(server):
             member_paths = [str(p)]
         count = len(member_paths)
 
-        with tarfile.open(output, mode_map[compress]) as tf:
-            tf.add(p, arcname=p.name)
+        out_real = os.path.realpath(output)
+        try:
+            with tarfile.open(output, mode_map[compress]) as tf:
+                # Skip the archive itself when it is written inside source.
+                tf.add(p, arcname=p.name,
+                       filter=lambda ti, _src=p: None
+                       if os.path.realpath(_src.parent / ti.name) == out_real else ti)
+        except OSError as e:
+            return {"error": f"could not create {output}: {e}"}
 
         result: dict[str, Any] = {
             "created": output,
             "files": count,
             "size_bytes": Path(output).stat().st_size,
         }
-        # Warn+log (do NOT refuse): members matching the sensitive-read
-        # denylist are still archived so legitimate full-directory backups
-        # keep working, but the inclusion is flagged to the caller and
-        # audit-logged.
-        warning = _warn_sensitive_archive("sassy_tar", output, member_paths)
-        if warning:
-            result["warning"] = warning
         return result
 
     @server.tool()
     def sassy_untar(archive: str, destination: str = "") -> dict[str, Any]:
-        """Extract a tar/tar.gz/tar.bz2/tar.xz archive."""
+        """Extract a tar/tar.gz/tar.bz2/tar.xz archive.
+
+        Same write checks as sassy_unzip: the destination and every member's
+        target must be writable under the file-tool policy.
+        """
         import tarfile
 
+        err = _refuse_sensitive_read("sassy_untar", archive) or _check_path(archive)
+        if err:
+            return {"error": err}
         p = Path(archive)
         if not p.exists():
             return {"error": f"{archive} does not exist"}
@@ -456,6 +573,9 @@ def register(server):
 
         try:
             with tarfile.open(p, "r:*") as tf:
+                err = _extract_target_error("sassy_untar", destination, tf.getnames())
+                if err:
+                    return {"error": err}
                 tf.extractall(destination, filter="data")
                 names = tf.getnames()
             return {
@@ -481,11 +601,21 @@ def register(server):
             _refusal = _refuse_sensitive_read("sassy_diff", _pth)
             if _refusal:
                 return {"error": _refusal}
+            _err = _check_path(_pth)
+            if _err:
+                return {"error": f"Error: {_err}"}
         pa, pb = Path(path_a), Path(path_b)
         if not pa.exists():
             return {"error": f"{path_a} does not exist"}
         if not pb.exists():
             return {"error": f"{path_b} does not exist"}
+        for _pth, _p in ((path_a, pa), (path_b, pb)):
+            # Regular files only (a FIFO blocks, /dev/zero never ends), and
+            # bounded: difflib is quadratic and both files are held in memory.
+            if not _p.is_file():
+                return {"error": f"{_pth} is not a regular file"}
+            if _p.stat().st_size > _MAX_DIFF_BYTES:
+                return {"error": f"{_pth} is larger than the {_MAX_DIFF_BYTES}-byte diff limit"}
 
         try:
             lines_a = pa.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
@@ -529,8 +659,7 @@ def register(server):
           explicit flag stops an "innocent fetch" prompt from being steered
           into a DELETE against an internal service.
         """
-        from sassymcp.modules._security import validate_url
-        ok, err = validate_url(url)
+        ok, err = _validate_url(url)
         if not ok:
             return {"error": err}
 
@@ -570,39 +699,58 @@ def register(server):
                         return {
                             "status": resp.status,
                             "headers": dict(resp.headers),
-                            "body": resp.read().decode("utf-8", errors="replace")[:10000],
+                            # Bounded read: the body is cut to 10000 chars
+                            # anyway, never pull an endless stream into memory.
+                            "body": resp.read(_MAX_HTTP_BODY_BYTES).decode("utf-8", errors="replace")[:10000],
                             "method": method.upper(),
                             "url": url,
                         }
 
                 return await asyncio.to_thread(_blocking_fetch)
             except urllib.error.HTTPError as e:
-                return {"status": e.code, "error": e.reason, "body": e.read().decode("utf-8", errors="replace")[:5000]}
+                return {"status": e.code, "error": e.reason, "body": e.read(_MAX_HTTP_BODY_BYTES).decode("utf-8", errors="replace")[:5000]}
             except Exception as e:
                 return {"error": str(e)}
 
         try:
             hdrs = json.loads(headers) if headers else {}
             async with safe_async_client(timeout=timeout_seconds, follow_redirects=True) as client:
-                resp = await client.request(
+                # Stream with a byte cap: client.request() would buffer the
+                # whole body, so a multi-GB or endless response exhausted
+                # memory before the 10000-char cut below ever applied.
+                async with client.stream(
                     method.upper(), url,
                     headers=hdrs,
                     content=body.encode("utf-8") if body else None,
-                )
+                ) as resp:
+                    raw = bytearray()
+                    truncated = False
+                    async for chunk in resp.aiter_bytes():
+                        room = _MAX_HTTP_BODY_BYTES - len(raw)
+                        if len(chunk) > room:
+                            raw += chunk[:room]
+                            truncated = True
+                            break
+                        raw += chunk
+            text = bytes(raw).decode(resp.encoding or "utf-8", errors="replace")
             # Try to parse response as JSON for cleaner output
             try:
-                resp_json = resp.json()
-                resp_body = resp_json
+                if truncated:
+                    raise ValueError("truncated body")
+                resp_body = json.loads(text)
             except Exception:
-                resp_body = resp.text[:10000]
+                resp_body = text[:10000]
 
-            return json.loads(json.dumps({
+            result = {
                 "status": resp.status_code,
                 "headers": dict(resp.headers),
                 "body": resp_body,
                 "method": method.upper(),
                 "url": url,
-            }, default=str))
+            }
+            if truncated:
+                result["truncated"] = f"body exceeded {_MAX_HTTP_BODY_BYTES} bytes; the rest was not downloaded"
+            return json.loads(json.dumps(result, default=str))
         except Exception as e:
             return {"error": str(e)}
 

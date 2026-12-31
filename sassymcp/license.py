@@ -198,7 +198,8 @@ def parse_license_key(key_string: str) -> dict | None:
             return None
         b64_data = parts[2]
         raw = json.loads(base64.urlsafe_b64decode(b64_data + "=="))
-        return raw
+        # A payload that decodes to a JSON int/string/list is not a key.
+        return raw if isinstance(raw, dict) else None
     except Exception:
         return None
 
@@ -223,7 +224,7 @@ def validate_license(key_string: str | None = None) -> dict:
     expires = parsed.get("expires", 0)
     addons = parsed.get("addons", []) or []
 
-    if not _verify_signature(parsed, signature):
+    if not isinstance(signature, str) or not _verify_signature(parsed, signature):
         return {"valid": False, "tier": "free", "addons": [], "reason": "invalid_signature"}
 
     if expires < time.time():
@@ -400,6 +401,16 @@ def deactivate_via_lemonsqueezy() -> dict:
                 "detail": ls_result.get("_network_error"),
                 "hint": "Local license intact. Try again when online.",
             }
+        if ls.is_transient_http_failure(ls_result):
+            # Same reasoning for an LS outage or throttle (5xx/429/408):
+            # deleting the file would drop the instance id, and without
+            # it the seat can never be freed.
+            return {
+                "status": "deferred",
+                "reason": f"http_{ls_result.get('_http_status')}",
+                "detail": ls_result.get("error"),
+                "hint": "Local license intact. Try again later.",
+            }
 
     remove_license()
     return {
@@ -508,11 +519,19 @@ async def weekly_validation_check():
             # key, we're done — no need to round-trip to LS.
             if await fast_revocation_check():
                 return
-            await _ls_revalidate(data, ls_key, ls_instance)
+            failure = await _ls_revalidate(data, ls_key, ls_instance)
         else:
+            failure = None
             await _legacy_revalidate(data)
 
-        data["last_online_check"] = time.time()
+        if failure:
+            # Non-decisive (outage, throttle, malformed answer): keep the
+            # license, record what happened, and leave last_online_check
+            # alone so the next startup retries instead of waiting a week.
+            data["last_check_failure"] = {"status": failure, "at": time.time()}
+        else:
+            data.pop("last_check_failure", None)
+            data["last_online_check"] = time.time()
         if LICENSE_FILE.exists():  # _ls_revalidate may have removed it
             atomic_write_json(LICENSE_FILE, data)
 
@@ -520,11 +539,16 @@ async def weekly_validation_check():
         logger.debug(f"Weekly license check failed (non-fatal): {e}")
 
 
-async def _ls_revalidate(data: dict, ls_key: str, ls_instance: str) -> None:
+async def _ls_revalidate(data: dict, ls_key: str, ls_instance: str) -> str | None:
     """Run an LS validate call from inside the async weekly checker.
 
     The synchronous httpx call in `_lemonsqueezy.validate()` would
     block the event loop, so we offload it via asyncio.to_thread.
+
+    Returns None when the check was conclusive (active, or a decisive
+    revocation that removed the file) and the failure label otherwise.
+    Only an explicit inactive/expired/disabled verdict removes the file:
+    a 5xx, a 429, or a body without a verdict says nothing about the key.
     """
     import asyncio
 
@@ -534,13 +558,13 @@ async def _ls_revalidate(data: dict, ls_key: str, ls_instance: str) -> None:
     is_active, status = ls.is_validation_active(resp)
     if is_active:
         logger.info(f"LS weekly check: license active (status={status})")
-        return
-    if status == "network_error":
-        logger.info("LS weekly check: network error, deferring (local license intact)")
-        return
-    # Any decisive non-active response = remove local file.
+        return None
+    if status not in ls.DECISIVE_STATUSES:
+        logger.info(f"LS weekly check: {status}, deferring (local license intact)")
+        return str(status)
     logger.warning(f"LS weekly check: license is {status} — removing local file")
     remove_license()
+    return None
 
 
 async def _legacy_revalidate(data: dict) -> None:

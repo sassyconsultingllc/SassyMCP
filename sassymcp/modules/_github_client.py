@@ -89,6 +89,29 @@ def _validate_owner_repo(path: str) -> None:
             )
 
 
+# A token saved through the setup wizard lives here, not in os.environ: an
+# environment variable is inherited by every process the server spawns
+# (shell tools, ssh, adb, browsers). The environment is still READ, for a
+# token the user exported themselves.
+_session_token: str | None = None
+
+
+def current_token() -> str:
+    """The token to use now: wizard-saved first, else the environment."""
+    return (_session_token
+            or os.environ.get("GITHUB_TOKEN")
+            or os.environ.get("GITHUB_PERSONAL_ACCESS_TOKEN")
+            or "")
+
+
+def set_token(token: str | None) -> None:
+    """Use `token` for this process (None: back to the environment) and drop
+    the cached client so the next call authenticates with it."""
+    global _session_token
+    _session_token = token or None
+    _drop_client()
+
+
 class GitHubClient:
     """Async GitHub REST API client with retry logic and rate-limit awareness."""
 
@@ -97,9 +120,10 @@ class GitHubClient:
     def __init__(self):
         if httpx is None:
             raise RuntimeError("httpx not installed. Install with: pip install httpx")
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GITHUB_PERSONAL_ACCESS_TOKEN")
+        token = current_token()
         if not token:
             raise RuntimeError("Set GITHUB_TOKEN or GITHUB_PERSONAL_ACCESS_TOKEN env var")
+        self._token = token
         self._headers = {
             "Authorization": f"token {token}",
             "Accept": "application/vnd.github+json",
@@ -270,9 +294,29 @@ class GitHubClient:
 _client: GitHubClient | None = None
 
 
-def get_client() -> GitHubClient:
-    """Get or create the shared GitHubClient singleton."""
+def _drop_client() -> None:
+    """Forget the singleton, closing its connection pool when a loop is running."""
     global _client
+    old, _client = _client, None
+    http = getattr(old, "_client", None)
+    if http is not None and not http.is_closed:
+        try:
+            import asyncio
+            asyncio.get_running_loop().create_task(http.aclose())
+        except RuntimeError:
+            pass  # no running loop: the pool is released when collected
+
+
+def get_client() -> GitHubClient:
+    """Get or create the shared GitHubClient singleton.
+
+    Rebuilt whenever the effective token changed (wizard save, or the
+    env var replaced), so a rotated token is used on the very next call
+    instead of the revoked one until restart.
+    """
+    global _client
+    if _client is not None and _client._token != current_token():
+        _drop_client()
     if _client is None:
         _client = GitHubClient()
     return _client

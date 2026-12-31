@@ -28,7 +28,6 @@ the tunnel itself keeps running either way.
 """
 from __future__ import annotations
 
-import os
 import re
 import socket
 import subprocess
@@ -96,6 +95,7 @@ def run_quick_tunnel(
     try:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -155,6 +155,19 @@ def run_quick_tunnel(
                 pass
             return 130
     finally:
+        # Any other exit (a write error on `out`, an exception from the
+        # allow-list, a decode error) used to leave cloudflared running with
+        # the tunnel still public. Whatever the reason, it stops here.
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
         if announced is None:
             _emit(
                 "NOTE: no trycloudflare hostname was seen in cloudflared's "

@@ -372,6 +372,38 @@ def test_explicit_scopes_honored(http, provider):
     assert access.scopes == ["read"]
 
 
+def _granted(http, provider, extra=None, scope=None):
+    cid = _register(http)["client_id"]
+    verifier_raw, challenge = _pkce()
+    rid = _request_id(http, cid, challenge, scope=scope)
+    loc = _approve(http, rid, extra={"approval_code": _approval_code(http, rid), **(extra or {})})
+    r = _exchange(http, cid, parse_qs(urlparse(loc).query)["code"][0], verifier_raw)
+    return cid, r.json(), set(_verify(provider, r.json()["access_token"]).scopes)
+
+
+def test_operator_can_give_full_access_on_the_consent_page(http, provider):
+    cid, tokens, scopes = _granted(http, provider, {"full_access": "yes"})
+    assert scopes == {"read", "write", "admin"} == set(tokens["scope"].split())
+    # and it survives a refresh
+    r = http.post("/token", data={"grant_type": "refresh_token", "client_id": cid,
+                                  "refresh_token": tokens["refresh_token"]})
+    assert set(_verify(provider, r.json()["access_token"]).scopes) == {"read", "write", "admin"}
+
+
+def test_full_access_is_never_the_default(http, provider):
+    assert _granted(http, provider)[2] == {"read", "write"}
+    assert _granted(http, provider, {"full_access": "no"})[2] == {"read", "write"}
+    assert _granted(http, provider, scope="read")[2] == {"read"}
+    cid = _register(http)["client_id"]
+    rid = _request_id(http, cid, _pkce()[1])
+    page = http.get("/oauth/consent", params={"request_id": rid, "full_access": "yes"}).text
+    assert 'name="full_access" value="yes">' in page and "checked" not in page
+    # Without the operator's code the tick gives nothing.
+    r = http.post("/oauth/consent", follow_redirects=False,
+                  data={"request_id": rid, "decision": "approve", "full_access": "yes"})
+    assert r.status_code == 403 and " checked>" in r.text  # kept for the next try
+
+
 def test_pkce_mismatch_rejected(http):
     reg = _register(http)
     _, challenge = _pkce()

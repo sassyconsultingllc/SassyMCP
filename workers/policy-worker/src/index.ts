@@ -35,7 +35,11 @@ import {
   type LsLicenseStatus,
   type LsValidation,
 } from "./lemonsqueezy";
-import { checkRateLimit } from "./ratelimit";
+import {
+  checkRateLimit,
+  IP_RATE_LIMIT_PER_MINUTE,
+  LS_LOOKUPS_PER_IP_PER_MINUTE,
+} from "./ratelimit";
 import { recordDecision, type Decision, type UsageCounts } from "./metering";
 
 export const POLICY_VERSION = "2026-09-22";
@@ -52,8 +56,10 @@ export interface Env {
 // ═══════════════════════════════════════════════════════════════════════
 
 /**
- * The 18 tool groups shipped by SassyMCP v1.16.0
- * (sassymcp/modules/_tool_loader.py :: TOOL_GROUPS). A group name arriving
+ * The 19 tool groups shipped by SassyMCP
+ * (sassymcp/modules/_tool_loader.py :: TOOL_GROUPS; the same list as
+ * ALL_GROUPS in sassymcp/modules/tool_profiles.py). Keep it in step with
+ * the Python side: a group missing here always gets `ask`. A group name arriving
  * in an evaluate request that is NOT in this list is treated as "unknown"
  * and yields `ask`, never `deny` — the scaffold fails toward usability.
  * Production may want to flip that to deny; see decidePolicy().
@@ -70,6 +76,7 @@ const KNOWN_GROUPS: readonly string[] = [
   "github_quick",
   "github_full",
   "v020",
+  "browser",
   "persona",
   "utility",
   "setup",
@@ -119,6 +126,7 @@ const TIER_GROUPS: Record<string, string[]> = {
     "github_quick",
     "github_full",
     "v020",
+    "browser",
     "persona",
     "utility",
     "setup",
@@ -287,20 +295,50 @@ function validateBody(
   };
 }
 
+/** Thrown when a KV operation a decision depends on fails. */
+class KvUnavailable extends Error {}
+
+type CachedOrLimited =
+  | { limited: false; validation: LsValidation }
+  | { limited: true; retryAfterSeconds: number };
+
 async function getCachedValidation(
   kv: KVNamespace,
   keyHash: string,
   licenseKey: string,
   instanceId: string,
-): Promise<LsValidation> {
-  const cacheKey = `lic:${keyHash}`;
+  ipHash: string,
+): Promise<CachedOrLimited> {
+  // The cache entry is per (key, instance). LemonSqueezy validates a key
+  // FOR an instance; keyed by the license alone, one activated instance's
+  // "active" answer was served to every other instance id for 15 minutes
+  // (seat-limit bypass), and a bogus instance's "invalid" answer was served
+  // to the real one (poisoning).
+  const cacheKey = `lic:${keyHash}:${await hashLicenseKey(instanceId)}`;
   try {
     const cached = (await kv.get(cacheKey, "json")) as CachedLicense | null;
     if (cached && cached.v === 1 && cached.validation) {
-      return cached.validation;
+      return { limited: false, validation: cached.validation };
     }
   } catch {
-    // Corrupt cache entry — fall through to a fresh LS validation.
+    // Corrupt or unreadable cache entry — fall through to a fresh LS
+    // validation, which is the authoritative answer anyway.
+  }
+
+  // A cache miss costs an upstream LemonSqueezy call: budget those per IP.
+  let lookups;
+  try {
+    lookups = await checkRateLimit(
+      kv,
+      `ls:${ipHash}`,
+      Date.now(),
+      LS_LOOKUPS_PER_IP_PER_MINUTE,
+    );
+  } catch (e) {
+    throw new KvUnavailable(String(e));
+  }
+  if (!lookups.allowed) {
+    return { limited: true, retryAfterSeconds: lookups.retryAfterSeconds };
   }
 
   const validation = await validateLicense(licenseKey, instanceId);
@@ -313,14 +351,69 @@ async function getCachedValidation(
       validation,
       cached_at: new Date().toISOString(),
     };
-    await kv.put(cacheKey, JSON.stringify(payload), {
-      expirationTtl: LICENSE_CACHE_TTL_SECONDS,
-    });
+    try {
+      await kv.put(cacheKey, JSON.stringify(payload), {
+        expirationTtl: LICENSE_CACHE_TTL_SECONDS,
+      });
+    } catch (e) {
+      // The answer is still correct without the cache; only the next
+      // request pays for another LS call.
+      console.warn(
+        JSON.stringify({ event: "license_cache_write_failed", error: String(e) }),
+      );
+    }
   }
-  return validation;
+  return { limited: false, validation };
+}
+
+function kvUnavailable(): Response {
+  // Fail CLOSED: with the limiter's store down the worker cannot bound
+  // abuse of the license service, so it answers no decision at all.
+  return errJson(
+    503,
+    "policy_unavailable",
+    "Policy storage is temporarily unavailable; no decision was made. Retry shortly.",
+    { retry_after_seconds: 5 },
+  );
+}
+
+function tooMany(retryAfterSeconds: number, message: string): Response {
+  return errJson(429, "rate_limited", message, {
+    retry_after_seconds: retryAfterSeconds,
+  });
 }
 
 async function handleEvaluate(request: Request, env: Env): Promise<Response> {
+  // ── 0. Per-IP rate limit, before the key is hashed or anything else is
+  //       spent on the request. Only the SHA-256 of the IP reaches KV. ──
+  const ipHash = await hashLicenseKey(
+    (request.headers.get("CF-Connecting-IP") ?? "").trim() || "unknown",
+  );
+  try {
+    const ipRl = await checkRateLimit(
+      env.POLICY_KV,
+      `ip:${ipHash}`,
+      Date.now(),
+      IP_RATE_LIMIT_PER_MINUTE,
+    );
+    if (!ipRl.allowed) {
+      console.log(
+        JSON.stringify({
+          event: "rate_limited_ip",
+          ip_prefix: ipHash.slice(0, 12),
+          retry_after_seconds: ipRl.retryAfterSeconds,
+        }),
+      );
+      return tooMany(
+        ipRl.retryAfterSeconds,
+        "Rate limit exceeded for this client address.",
+      );
+    }
+  } catch (e) {
+    console.error(JSON.stringify({ event: "kv_error", where: "ip_rate_limit", error: String(e) }));
+    return kvUnavailable();
+  }
+
   // ── 1. Auth: the Bearer <redacted> IS the LemonSqueezy license key. ──
   const auth = request.headers.get("Authorization") ?? "";
   const match = /^Bearer (.+)$/.exec(auth);
@@ -336,7 +429,13 @@ async function handleEvaluate(request: Request, env: Env): Promise<Response> {
   const keyPrefix = keyHash.slice(0, 12); // logging only — never the key
 
   // ── 2. Rate limit (before any LS call, so abuse can't hammer LS). ──
-  const rl = await checkRateLimit(env.POLICY_KV, keyHash);
+  let rl;
+  try {
+    rl = await checkRateLimit(env.POLICY_KV, keyHash);
+  } catch (e) {
+    console.error(JSON.stringify({ event: "kv_error", where: "key_rate_limit", key_prefix: keyPrefix, error: String(e) }));
+    return kvUnavailable();
+  }
   if (!rl.allowed) {
     console.log(
       JSON.stringify({
@@ -345,11 +444,9 @@ async function handleEvaluate(request: Request, env: Env): Promise<Response> {
         retry_after_seconds: rl.retryAfterSeconds,
       }),
     );
-    return errJson(
-      429,
-      "rate_limited",
+    return tooMany(
+      rl.retryAfterSeconds,
       "Rate limit exceeded for this license key.",
-      { retry_after_seconds: rl.retryAfterSeconds },
     );
   }
 
@@ -381,12 +478,34 @@ async function handleEvaluate(request: Request, env: Env): Promise<Response> {
   const body = parsed.body;
 
   // ── 5. License validation (KV-cached, 15 min). ──
-  const validation = await getCachedValidation(
-    env.POLICY_KV,
-    keyHash,
-    licenseKey,
-    instanceId,
-  );
+  let looked;
+  try {
+    looked = await getCachedValidation(
+      env.POLICY_KV,
+      keyHash,
+      licenseKey,
+      instanceId,
+      ipHash,
+    );
+  } catch (e) {
+    if (!(e instanceof KvUnavailable)) throw e;
+    console.error(JSON.stringify({ event: "kv_error", where: "ls_lookup_limit", key_prefix: keyPrefix, error: e.message }));
+    return kvUnavailable();
+  }
+  if (looked.limited) {
+    console.log(
+      JSON.stringify({
+        event: "rate_limited_ls_lookup",
+        ip_prefix: ipHash.slice(0, 12),
+        retry_after_seconds: looked.retryAfterSeconds,
+      }),
+    );
+    return tooMany(
+      looked.retryAfterSeconds,
+      "Too many license validations from this client address.",
+    );
+  }
+  const validation = looked.validation;
   const tier = tierForVariant(validation.variantId);
 
   // The client-reported tier is informational only. A mismatch is worth a
@@ -408,11 +527,23 @@ async function handleEvaluate(request: Request, env: Env): Promise<Response> {
     tier,
     body.group,
   );
-  const usage: UsageCounts = await recordDecision(
-    env.POLICY_KV,
-    keyHash,
-    decision,
-  );
+  // Metering fails OPEN: the decision is already made and is correct
+  // without the counters, so a KV error must not turn it into a 500.
+  let usage: UsageCounts;
+  try {
+    usage = await recordDecision(env.POLICY_KV, keyHash, decision);
+  } catch (e) {
+    console.warn(
+      JSON.stringify({ event: "metering_failed", key_prefix: keyPrefix, error: String(e) }),
+    );
+    usage = {
+      date: new Date().toISOString().slice(0, 10),
+      total: 0,
+      allow: 0,
+      ask: 0,
+      deny: 0,
+    };
+  }
 
   console.log(
     JSON.stringify({
@@ -455,7 +586,19 @@ export default {
     }
 
     if (request.method === "POST" && path === "/v1/policy/evaluate") {
-      return handleEvaluate(request, env);
+      try {
+        return await handleEvaluate(request, env);
+      } catch (e) {
+        // Last resort: an error envelope the agent can parse, never the
+        // platform's bare 500 page. No decision is implied (fail closed).
+        console.error(JSON.stringify({ event: "evaluate_failed", error: String(e) }));
+        return errJson(
+          503,
+          "policy_unavailable",
+          "The policy service hit an internal error; no decision was made. Retry shortly.",
+          { retry_after_seconds: 5 },
+        );
+      }
     }
 
     return errJson(

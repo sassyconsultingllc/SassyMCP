@@ -22,6 +22,7 @@ Compatible with Claude Desktop, Grok Desktop, Cursor, Windsurf, and any MCP clie
 
 import asyncio
 import functools
+import inspect
 import json
 import logging
 import os
@@ -195,8 +196,11 @@ def _ensure_default_token() -> str | None:
             logger.warning(f"tokens.json unreadable ({e}); leaving it alone, skipping bootstrap")
             return None
 
+    if not isinstance(tokens_data.get("tokens"), list):
+        logger.warning("tokens.json has no \"tokens\" list; leaving it alone, skipping bootstrap")
+        return None
     for entry in tokens_data.get("tokens", []):
-        if entry.get("client_id") == "default":
+        if isinstance(entry, dict) and entry.get("client_id") == "default":
             tok = entry.get("token")
             if isinstance(tok, str) and len(tok) >= 16:
                 return tok
@@ -221,7 +225,10 @@ def _ensure_default_token() -> str | None:
         logger.info(f"Bootstrapped default auth token -> {TOKENS_FILE}")
         return new_token
     except Exception as e:
-        logger.warning(f"Token bootstrap failed, auth will be disabled: {e}")
+        logger.warning(
+            f"Token bootstrap failed ({e}); no auth token is active. The HTTP "
+            "server will refuse to start on a non-loopback bind."
+        )
         return None
 
 
@@ -553,6 +560,55 @@ def _touch_peer_from_ctx():
         pass
 
 
+def _caller_token():
+    """The access token of the request being served, or None.
+
+    None means nobody to restrict: stdio (the local user), a direct call,
+    or HTTP with auth switched off. The token is read from the request
+    that carried this tool call (a stateful HTTP session's handler task
+    keeps the contextvars of the request that opened it, so the SDK's
+    auth contextvar alone would report the first request's token).
+    With auth on, a request that carries no token gets an empty one.
+    """
+    request = None
+    try:
+        from mcp.server.lowlevel.server import request_ctx
+        request = getattr(request_ctx.get(), "request", None)
+    except LookupError:
+        pass
+    scope = getattr(request, "scope", None)
+    user = scope.get("user") if isinstance(scope, dict) else None
+    access = getattr(user, "access_token", None)
+    if access is None:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+        access = get_access_token()
+    if access is None and request is not None and getattr(
+            getattr(mcp, "settings", None), "auth", None) is not None:
+        from mcp.server.auth.provider import AccessToken
+        access = AccessToken(token="", client_id="?", scopes=[])
+    return access
+
+
+def _scope_refusal(fn, tool_name: str, args: tuple, kwargs: dict) -> dict | None:
+    """The refusal for a call the caller's token scopes do not cover."""
+    from sassymcp import _scopes
+
+    access = _caller_token()
+    if access is None or not _scopes.enforced():
+        return None
+    arguments = kwargs
+    if args:
+        try:
+            arguments = inspect.signature(fn).bind_partial(*args, **kwargs).arguments
+        except (TypeError, ValueError):
+            arguments = kwargs
+    needed = _scopes.required_scope(tool_name, arguments)
+    held = set(access.scopes or [])
+    if needed is None or needed in held:
+        return None
+    return _scopes.refusal(tool_name, needed, held, access.client_id)
+
+
 def audit_tool(fn):
     """Decorator: audit logging, rate limiting, error recovery for every tool."""
     @functools.wraps(fn)
@@ -564,37 +620,56 @@ def audit_tool(fn):
         # Rate limiting
         group = get_group_for_tool(tool_name)
 
+        # Token scopes: `write` for tools that change things, `admin` for
+        # commands and safety settings (sassymcp._scopes). sassy_batch
+        # dispatches each inner tool through this same wrapper, so a batch
+        # is checked per operation.
+        denied = _scope_refusal(fn, tool_name, args, kwargs)
+        if denied is not None:
+            _audit_refusal(log_tool_call, tool_name,
+                           f"token lacks scope '{denied['missing_scope']}'")
+            raise ToolError(json.dumps(denied, indent=2))
+
         # Offline gate. Fires ONLY on a confirmed-offline probe and only for
         # tools that genuinely need egress — a fast, accurate refusal naming
         # the local substitute beats a 30s DNS timeout the model then has to
         # interpret. Never blocks LAN or local tools; SASSYMCP_OFFLINE_GATE=off
         # disables it entirely. Any failure here falls through to the call.
+        refusal = None
         try:
             from sassymcp import _netstate
             refusal = _netstate.gate(tool_name, group, kwargs)
-            if refusal is not None:
-                _audit_refusal(log_tool_call, tool_name,
-                               f"offline gate: {refusal.get('error', 'offline')}")
-                # Raised (not returned): refusals must reach the client
-                # with isError=true, never as successful results.
-                raise ToolError(json.dumps(refusal, indent=2))
         except Exception:
-            pass
+            refusal = None
+        if refusal is not None:
+            # Outside the try: a refusal raised inside it was swallowed by
+            # the fall-through handler, so the tool ran and the audit log
+            # said "refused" for a call that executed.
+            _audit_refusal(log_tool_call, tool_name,
+                           f"offline gate: {refusal.get('error', 'offline')}")
+            # Raised (not returned): refusals must reach the client
+            # with isError=true, never as successful results.
+            raise ToolError(json.dumps(refusal, indent=2))
+
+        # Isolated desktop asked for but not running: refuse, never fall back
+        # to the user's own mouse and keyboard.
+        from sassymcp import _desktop
+        if _desktop.is_gui_tool(fn) and (why := _desktop.refusal()):
+            _audit_refusal(log_tool_call, tool_name, "isolated desktop unavailable")
+            raise ToolError(json.dumps({"error": why, "tool": tool_name, "retryable": False}))
 
         acquired = False
         if _rate_limiter and group:
+            # The refusal is decided inside the try and raised after it:
+            # raised inside, `except Exception` caught the ToolError and
+            # (outside strict mode) let the refused call run.
+            limiter_error = None
             try:
                 acquired = await _rate_limiter.acquire(group)
-                if not acquired:
-                    _audit_refusal(log_tool_call, tool_name,
-                                   f"rate limit hit (group: {group})")
-                    raise ToolError(json.dumps({
-                        "error": f"Rate limited (group: {group})",
-                        "retryable": True,
-                        "retry_after_seconds": 5,
-                        "retry_hint": f"Group '{group}' is at capacity. Wait a moment.",
-                    }))
             except Exception as e:
+                limiter_error = e
+                acquired = False
+            if limiter_error is not None:
                 if _strict_rate_limit():
                     # Strict mode (opt-in): fail CLOSED. A limiter that
                     # throws is indistinguishable from no limiter at all,
@@ -602,16 +677,25 @@ def audit_tool(fn):
                     # unthrottled.
                     _audit_refusal(log_tool_call, tool_name,
                                    f"rate limiter errored in strict mode "
-                                   f"(group: {group}): {e}")
+                                   f"(group: {group}): {limiter_error}")
                     raise ToolError(json.dumps({
-                        "error": f"Rate limited (group: {group})",
+                        "error": f"Rate limiter unavailable (group: {group})",
                         "retryable": True,
                         "retry_after_seconds": 5,
                         "retry_hint": "Rate limiter errored and "
                                       "SASSYMCP_STRICT_RATE_LIMIT=1 fails "
                                       "closed. Wait a moment and retry.",
                     }))
-                acquired = False  # limiter failure = allow through
+                # limiter failure outside strict mode = allow through
+            elif not acquired:
+                _audit_refusal(log_tool_call, tool_name,
+                               f"rate limit hit (group: {group})")
+                raise ToolError(json.dumps({
+                    "error": f"Rate limited (group: {group})",
+                    "retryable": True,
+                    "retry_after_seconds": 5,
+                    "retry_hint": f"Group '{group}' is at capacity. Wait a moment.",
+                }))
         elif _rate_limiter:
             # Limiter is up but this tool has no group mapping — it would
             # otherwise bypass rate limiting silently.
@@ -673,15 +757,13 @@ def audit_tool(fn):
             _touch_peer_from_ctx()
             if log_tool_call:
                 try:
-                    _SENSITIVE_KEYS = {"password", "token", "secret", "key", "auth",
-                                       "credential", "pw", "pass", "api_key", "apikey"}
+                    # Redaction by name segment, sibling name, header and
+                    # value shape lives in audit.redact_args.
+                    from sassymcp.modules.audit import redact_args
                     safe_args = {}
-                    for k, v in kwargs.items():
-                        if any(s in k.lower() for s in _SENSITIVE_KEYS):
-                            safe_args[k] = "***REDACTED***"
-                        else:
-                            s = str(v)
-                            safe_args[k] = s[:200] if len(s) > 200 else v
+                    for k, v in redact_args(kwargs).items():
+                        s = str(v)
+                        safe_args[k] = s[:200] if len(s) > 200 else v
                     log_tool_call(
                         tool_name=tool_name,
                         args=safe_args,
@@ -724,7 +806,13 @@ def _wrap_all_tools():
                 tool.is_async = True
         logger.info(f"Audit middleware applied to {len(tools)} tools")
     except Exception as e:
-        logger.warning(f"Audit middleware wiring failed (non-fatal): {e}")
+        # Fatal: without the wrapper there is no audit log, no rate limit,
+        # no offline gate and no isolated-desktop refusal on any tool.
+        logger.error(f"Audit middleware wiring failed: {e}")
+        raise RuntimeError(
+            f"sassymcp: audit middleware could not be applied ({e}); "
+            "refusing to serve tools without it"
+        ) from e
 
 
 def _wrap_remote_policy():
@@ -942,6 +1030,9 @@ def _reexec_process() -> None:
         sys.stderr.flush()
     except Exception:
         pass
+    # exec keeps children and environment: hand back the user's DISPLAY first.
+    from sassymcp import _desktop
+    _desktop.stop()
     try:
         os.execv(argv[0], argv)
     except Exception as e:
@@ -1207,6 +1298,72 @@ def _load_modules():
 
 
 # ── Entry Point ────────────────────────────────────────────────────────
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _refuse_open_bind(host: str, token: str | None) -> None:
+    """Exit when the HTTP server would be reachable off-box with no auth.
+
+    No active token means either the operator opted out
+    (SASSYMCP_NO_AUTH=1, which stays a loud warning) or the token bootstrap
+    failed, e.g. an unwritable SASSYMCP_HOME. The second case used to
+    disable auth silently; on a non-loopback bind that is an open server
+    nobody asked for.
+    """
+    if token or host in _LOOPBACK_HOSTS:
+        return
+    if os.environ.get("SASSYMCP_NO_AUTH") == "1":
+        logger.warning(
+            f"Auth is DISABLED (SASSYMCP_NO_AUTH=1) on non-loopback "
+            f"host {host} — this server is OPEN to your LAN/network "
+            "with no credentials. Bind to 127.0.0.1 or enable auth."
+        )
+        return
+    sys.exit(
+        f"sassymcp: refusing to start: no auth token is active and the bind "
+        f"host {host} is not loopback. The token bootstrap failed (see the "
+        f"warning above; is $SASSYMCP_HOME writable?). Fix that, set "
+        "SASSYMCP_AUTH_TOKEN, bind to 127.0.0.1, or set SASSYMCP_NO_AUTH=1 "
+        "to run open on purpose."
+    )
+
+
+def _isolate_stdio_pipes() -> bool:
+    """Keep the JSON-RPC pipe out of every child process (stdio transport).
+
+    fd 0 and fd 1 ARE the protocol stream, and every child the server
+    spawns inherits them: a child that reads stdin eats protocol bytes, one
+    that writes stdout corrupts the stream. Move the pipe to private
+    close-on-exec descriptors, rebind sys.stdin / sys.stdout to those (the
+    MCP SDK's stdio_server reads sys.stdin.buffer / sys.stdout.buffer when
+    it starts), then point fd 0 at the null device and fd 1 at stderr.
+    Must run before anything reads stdin.
+
+    POSIX only. On Windows the standard handles a child gets are decided
+    by the Win32 process parameters, not by CRT descriptors 0/1, and this
+    has not been verified there, so it is left alone. Returns True when
+    the pipes were moved.
+    """
+    if os.name == "nt":
+        return False
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    in_fd = os.dup(0)    # os.dup() descriptors are non-inheritable
+    out_fd = os.dup(1)
+    new_in = open(in_fd, "r", encoding="utf-8", errors="replace")
+    new_out = open(out_fd, "w", encoding="utf-8")
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull, 0)
+    finally:
+        os.close(devnull)
+    os.dup2(2, 1)
+    sys.stdin, sys.stdout = new_in, new_out
+    return True
+
 
 def _is_piped() -> bool:
     """Detect if stdin is connected to a pipe (MCP client) or a terminal (human)."""
@@ -1790,6 +1947,9 @@ def _dispatch_subcommand() -> int | None:
     if sub == "supervise":
         from sassymcp.supervisor import main as _supervise_main
         return _supervise_main(sys.argv[2:])
+    if sub == "desktop":
+        from sassymcp._desktop import main as _desktop_main
+        return _desktop_main(sys.argv[2:])
     if sub == "mesh":
         return _cli_mesh(sys.argv[2:])
     if sub in ("setup", "wizard"):
@@ -1817,7 +1977,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=f"SassyMCP Server v{__version__}",
-        epilog="Subcommands: setup | install | supervise | mesh | generate-token | show-token | "
+        epilog="Subcommands: setup | install | supervise | desktop | mesh | generate-token | show-token | "
                "allow-host | deny-host | list-hosts | tunnel  "
                "(e.g. `sassymcp.exe setup` opens the interactive wizard; "
                "`sassymcp tunnel` starts a quick tunnel and auto allow-lists it)\n"
@@ -1898,6 +2058,13 @@ def main():
         else:
             args.http = True
 
+    if args.stdio:
+        # Before anything can spawn a child or read stdin.
+        try:
+            _isolate_stdio_pipes()
+        except Exception as _e:
+            logger.warning(f"stdio pipe isolation skipped: {_e}")
+
     # Bootstrap external tools into PATH before any module loads
     try:
         from sassymcp.modules.tools_manager import bootstrap as _tools_bootstrap
@@ -1909,6 +2076,10 @@ def main():
             )
     except Exception as _e:
         logger.debug(f"Tools bootstrap skipped: {_e}")
+
+    # Before any module can import a GUI library: those bind to $DISPLAY once.
+    from sassymcp import _desktop
+    _desktop.start()
 
     # Load everything
     _load_modules()
@@ -1977,8 +2148,7 @@ def main():
         # (self-signed cert is regenerated below). If the user explicitly
         # passed --insecure-auth, we honor that (their tunnel/proxy is
         # presumably handling TLS upstream) but log a loud warning.
-        _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
-        host_is_loopback = args.host in _LOOPBACK
+        host_is_loopback = args.host in _LOOPBACK_HOSTS
         if _ACTIVE_AUTH_TOKEN and not host_is_loopback and not args.ssl:
             if args.insecure_auth:
                 logger.warning(
@@ -1995,15 +2165,9 @@ def main():
                 )
                 args.ssl = True
 
-        if not _ACTIVE_AUTH_TOKEN and not host_is_loopback:
-            # SASSYMCP_NO_AUTH=1 (or token bootstrap failure) on a
-            # non-loopback bind is a fully open LAN server — that deserves
-            # a warning, not just the banner's info-level "Auth: disabled".
-            logger.warning(
-                f"Auth is DISABLED (SASSYMCP_NO_AUTH=1) on non-loopback "
-                f"host {args.host} — this server is OPEN to your LAN/network "
-                "with no credentials. Bind to 127.0.0.1 or enable auth."
-            )
+        # No token on a non-loopback bind: a warning when the operator
+        # asked for it (SASSYMCP_NO_AUTH=1), a refusal to start otherwise.
+        _refuse_open_bind(args.host, _ACTIVE_AUTH_TOKEN)
 
         # -- OAuth authorization server ---------------------------------
         # When bearer auth is active and the effective issuer is a valid

@@ -78,9 +78,18 @@ def register(server):
 
     @server.tool()
     def sassy_state_get(tool_name: str, key: str) -> dict[str, Any]:
-        """Retrieve persistent state for a tool. Returns JSON-encoded value."""
-        value = _state_manager.get(tool_name, key)
-        return value
+        """Retrieve persistent state for a tool.
+
+        Returns {"tool", "key", "found", "value"}; value is None when the key
+        was never set. (The stored value itself can be a string, list or
+        None, none of which satisfies the declared dict return type, so it
+        is wrapped rather than returned bare.)
+        """
+        missing = object()
+        value = _state_manager.get(tool_name, key, missing)
+        found = value is not missing
+        return {"tool": tool_name, "key": key, "found": found,
+                "value": value if found else None}
 
     @server.tool()
     def sassy_state_clear(tool_name: str = "", confirm: str = "") -> str:

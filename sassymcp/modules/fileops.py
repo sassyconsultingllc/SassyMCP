@@ -8,11 +8,13 @@ read_multiple_files for batch reads, and image rendering support.
 """
 
 import json
+import os
 import re
 import shutil
 import time
 from pathlib import Path
 
+from sassymcp._atomic import atomic_write_bytes
 from sassymcp.modules import audit as _audit
 from sassymcp.modules._security import (
     is_protected_path,
@@ -38,8 +40,8 @@ def _check_path(path: str) -> str | None:
     # default (strict) mode with no sandbox configured this is a no-op —
     # a path with no command always resolves to "allow" — so existing
     # behaviour is unchanged until the operator opts into sandbox/rules.
-    # The engine must never crash a tool, so failures fall through to
-    # the pre-existing protected/sensitive-path floor below.
+    # The engine must never crash a tool, but a failing engine must not
+    # silently disable the sandbox either: an error here FAILS CLOSED.
     try:
         from sassymcp import policy
         d = policy.evaluate(path=path)
@@ -50,8 +52,8 @@ def _check_path(path: str) -> str | None:
         # only the NEW engine verdicts: the sandbox jail and explicit rules.
         if d.action != "allow" and not d.reason.startswith("protected path"):
             return f"refused by permission policy ({d.mode}): {d.reason}"
-    except Exception:
-        pass
+    except Exception as e:
+        return f"refused: permission policy check failed ({e!r})"
     return None
 
 
@@ -141,6 +143,103 @@ def _refuse_sensitive_read(tool_name: str, path: str) -> str | None:
     return f"Refused: will not read {label} ({path}): {reason}"
 
 
+def _find_sensitive_member(path: str | Path, _seen: set | None = None) -> str | None:
+    """First path at or under `path` that is on the sensitive-read denylist.
+
+    The denylist matches a path or its DESCENDANTS, so relocating an
+    ANCESTOR (copy ~ elsewhere, zip ~/.., stage ~/.ssh's parent) would carry
+    the credential files out from under it. Tools that relocate or pack a
+    whole tree call this and refuse when it returns a path.
+
+    Symlinked directories are followed (copytree does), with a visited set
+    so a link cycle terminates.
+    """
+    if is_sensitive_read_path(path)[0]:
+        return str(path)
+    p = Path(path).absolute()
+    try:
+        if not p.is_dir():
+            return None
+        resolved = p.resolve(strict=False)
+    except OSError:
+        return None
+    seen = _seen if _seen is not None else set()
+    if resolved in seen:
+        return None
+    seen.add(resolved)
+
+    # Fast path: the denylist is a short list of roots, so "does this tree
+    # contain one" is a handful of lexists() calls rather than one predicate
+    # call (~0.3 ms) per file of a home directory. With the roots known,
+    # only symlinks can still reach a sensitive path, so only they need the
+    # predicate. If the roots cannot be read, every entry is checked.
+    fast = False
+    try:
+        from sassymcp.modules._security import _sensitive_read_roots
+        for root in _sensitive_read_roots():
+            try:
+                r = root.resolve(strict=False)
+            except (OSError, ValueError):
+                r = root.absolute()
+            if resolved in r.parents and os.path.lexists(r):
+                return str(r)
+        fast = True
+    except Exception:
+        fast = False
+
+    for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+        for name in (*dirnames, *filenames):
+            full = os.path.join(dirpath, name)
+            is_link = os.path.islink(full)
+            if fast and not is_link:
+                continue
+            if is_sensitive_read_path(full)[0]:
+                return full
+            if is_link and os.path.isdir(full):
+                hit = _find_sensitive_member(os.path.realpath(full), seen)
+                if hit:
+                    return f"{full} -> {hit}"
+    return None
+
+
+def _refuse_sensitive_tree(tool_name: str, path: str | Path) -> str | None:
+    """Refusal string when `path` is, or contains, credential material."""
+    try:
+        member = _find_sensitive_member(path)
+    except Exception as e:  # fail closed: an unscannable tree is not relocated
+        member = f"{path} (scan failed: {e!r})"
+    if not member:
+        return None
+    _audit.log_intercept(tool_name, "sensitive_tree_refused",
+                         str(path), [str(member)], ["contains sensitive-read path"])
+    return (f"Refused: {path} contains credential/secret material on the "
+            f"sensitive-read denylist (first match: {member}). Relocating or "
+            "archiving it would move those files out of their protected location.")
+
+
+# Whole-file reads are capped: a multi-GB log must not be pulled into memory.
+_MAX_READ_BYTES = 5_000_000
+
+
+def _read_text_capped(p: Path, tail: bool = False) -> tuple[str, int]:
+    """Read at most _MAX_READ_BYTES of a REGULAR file as UTF-8 text.
+
+    Returns (text, bytes_not_read). Raises OSError for anything that is not
+    a regular file: a FIFO blocks forever and /dev/zero never ends. With
+    tail=True the LAST _MAX_READ_BYTES are read, so tail reads of a large
+    log still work.
+    """
+    if not p.is_file():
+        raise OSError("not a regular file (device, FIFO or socket)")
+    with open(p, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        skipped = max(0, size - _MAX_READ_BYTES)
+        if tail and skipped:
+            f.seek(skipped)
+        data = f.read(_MAX_READ_BYTES)
+    return data.decode("utf-8", errors="replace"), skipped
+
+
 _STAGING_FOLDER = "_DELETE_"
 
 
@@ -168,6 +267,13 @@ def register(server):
         if prot:
             _audit.log_intercept("sassy_safe_delete", "protected", str(p), [str(p)], [reason or "protected"])
             return f"Refused: {p} is protected ({reason})"
+
+        # Staging is a MOVE: ~/.ssh would become ~/_DELETE_/.ssh, which the
+        # sensitive-read denylist no longer covers. Refuse credential
+        # material and any directory that contains it.
+        refusal = _refuse_sensitive_tree("sassy_safe_delete", p)
+        if refusal:
+            return refusal
 
         staging = p.parent / _STAGING_FOLDER
         try:
@@ -215,7 +321,7 @@ def register(server):
         if p.is_dir():
             return f"Error: {path} is a directory — use sassy_list_dir"
         try:
-            text = p.read_text(encoding="utf-8", errors="replace")
+            text, skipped = _read_text_capped(p, tail=offset < 0)
         except (OSError, PermissionError) as e:
             return f"Error reading {path}: {e}"
 
@@ -231,6 +337,11 @@ def register(server):
 
         remaining = total - start_line - len(selected)
         header = f"[Reading {len(selected)} lines from line {start_line} (total: {total}, {remaining} remaining)]"
+        if skipped:
+            where = "first" if offset < 0 else "last"
+            header += (f"\n[TRUNCATED: file exceeds the {_MAX_READ_BYTES}-byte read cap; "
+                       f"the {where} {skipped} bytes were not read and line numbers "
+                       "count only the part that was]")
         numbered = [f"  {start_line + i + 1:>5}\t{line}" for i, line in enumerate(selected)]
         return header + "\n" + "\n".join(numbered)
 
@@ -240,10 +351,17 @@ def register(server):
         try:
             file_list = json.loads(paths)
         except json.JSONDecodeError:
-            file_list = [p.strip() for p in paths.split(",") if p.strip()]
+            file_list = None
+        if isinstance(file_list, str):
+            file_list = [file_list]
+        elif not isinstance(file_list, list):
+            # Not JSON, or JSON that is not an array (paths="5" parses to an
+            # int): treat the argument as a comma-separated list of paths.
+            file_list = [p.strip() for p in str(paths).split(",") if p.strip()]
 
         results = []
         for fp in file_list:
+            fp = str(fp)
             # Safety floor first: never surface credential/secret bytes,
             # regardless of permission mode.
             refusal = _refuse_sensitive_read("sassy_read_multiple", fp)
@@ -259,8 +377,10 @@ def register(server):
                 results.append(f"--- {fp} ---\nError: file not found")
                 continue
             try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-                results.append(f"--- {fp} ({len(text.splitlines())} lines) ---\n{text}")
+                text, skipped = _read_text_capped(p)
+                note = (f"\n[TRUNCATED: {skipped} bytes beyond the "
+                        f"{_MAX_READ_BYTES}-byte read cap were not read]") if skipped else ""
+                results.append(f"--- {fp} ({len(text.splitlines())} lines) ---\n{text}{note}")
             except Exception as e:
                 results.append(f"--- {fp} ---\nError: {e}")
         return "\n\n".join(results)
@@ -350,7 +470,9 @@ def register(server):
                 with open(p, "ab") as f:
                     f.write(data)
             else:
-                p.write_bytes(data)
+                # temp file + fsync + rename: a crash or a full disk mid-write
+                # cannot leave the target truncated.
+                atomic_write_bytes(p, data)
         except OSError as e:
             return f"Error writing {p}: {e}"
         lines = content.count("\n") + (0 if content.endswith("\n") else 1)
@@ -434,16 +556,19 @@ def register(server):
         results = []
         p = Path(path)
         flags = re.IGNORECASE if ignore_case else 0
+        try:
+            pat = re.compile(pattern, flags)
+        except (re.error, TypeError) as e:
+            return f"Error: invalid regular expression {pattern!r}: {e}"
 
         if search_type == "files":
             glob_pat = file_pattern or "*"
             for match in p.rglob(glob_pat):
-                if re.search(pattern, match.name, flags):
+                if pat.search(match.name):
                     results.append(str(match))
                     if len(results) >= max_results:
                         break
         else:
-            pat = re.compile(pattern, flags)
             glob_pat = file_pattern or "*"
             for fpath in p.rglob(glob_pat):
                 if not fpath.is_file() or fpath.stat().st_size > 5_000_000:
@@ -491,6 +616,16 @@ def register(server):
         refusal = _refuse_sensitive_read("sassy_move", source)
         if refusal:
             return refusal
+        # ... and so is a directory that CONTAINS such material (~, /etc):
+        # the denylist only matches a path or its descendants, so the walk
+        # is what stops "relocate the ancestor, then read the copy".
+        refusal = _refuse_sensitive_tree("sassy_move", source)
+        if refusal:
+            return refusal
+        # A destination inside a credential store is a write there.
+        dst_denied, dst_reason = is_sensitive_read_path(destination)
+        if dst_denied:
+            return f"Refused: destination is a sensitive path. {dst_reason}"
         for p in (source, destination):
             err = _check_path(p)
             if err:
@@ -537,6 +672,16 @@ def register(server):
         refusal = _refuse_sensitive_read("sassy_copy", source)
         if refusal:
             return refusal
+        # ... and so is a directory that CONTAINS such material (~, /etc):
+        # the denylist only matches a path or its descendants, so the walk
+        # is what stops "relocate the ancestor, then read the copy".
+        refusal = _refuse_sensitive_tree("sassy_copy", source)
+        if refusal:
+            return refusal
+        # A destination inside a credential store is a write there.
+        dst_denied, dst_reason = is_sensitive_read_path(destination)
+        if dst_denied:
+            return f"Refused: destination is a sensitive path. {dst_reason}"
         for p in (source, destination):
             err = _check_path(p)
             if err:
@@ -631,10 +776,17 @@ def register(server):
 
     @server.tool()
     def sassy_mkdir(path: str) -> str:
-        """Create a directory (and any missing parents)."""
-        err = _check_path(path)
+        """Create a directory (and any missing parents).
+
+        A write like any other: refused inside credential stores and
+        protected roots (the SassyMCP source tree, the SassyMCP home).
+        """
+        err = _check_write_path(path)
         if err:
             return f"Error: {err}"
         p = Path(path)
-        p.mkdir(parents=True, exist_ok=True)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return f"Error creating {path}: {e}"
         return f"Created {p.resolve()}"

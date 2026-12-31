@@ -125,10 +125,15 @@ def log_pattern_event(event: str, tool_name: str, pattern: str, command: str, ex
             "pattern_event": True,
             "tool": tool_name,
             "pattern": pattern,
-            "command": command[:500],
+            # Same value-level masking as log_tool_call: a command line can
+            # carry a PAT, a password flag or a credentialed URL.
+            "command": _redact_value(command)[:500],
         }
         if extra:
-            entry.update({k: (str(v)[:300] if not isinstance(v, (int, float, bool)) else v) for k, v in extra.items()})
+            for k, v in extra.items():
+                if is_sensitive_name(k):
+                    continue  # confirm tokens and the like never reach the log
+                entry[k] = v if isinstance(v, (int, float, bool)) else _redact_value(v)[:300]
         append_audit(_LOG_FILE, entry)
         _rotate_jsonl_if_needed()
         append_audit(_JSONL_FILE, entry)
@@ -151,9 +156,9 @@ def log_intercept(tool_name: str, keyword: str, command: str, targets: list, res
             "event": "intercept_delete",
             "tool": tool_name,
             "keyword": keyword,
-            "command": command[:500],
-            "targets": [str(t)[:300] for t in targets],
-            "results": [str(r)[:300] for r in results],
+            "command": _redact_value(command)[:500],
+            "targets": [_redact_value(t)[:300] for t in targets],
+            "results": [_redact_value(r)[:300] for r in results],
         }
         append_audit(_LOG_FILE, entry)
         _rotate_jsonl_if_needed()
@@ -162,11 +167,41 @@ def log_intercept(tool_name: str, keyword: str, command: str, targets: list, res
         pass
 
 
-_SENSITIVE_KEY_FRAGMENTS = (
-    "password", "passwd", "secret", "token", "api_key", "apikey",
-    "auth", "bearer", "credential", "session_id", "cookie",
-    "private_key", "privkey", "pw", "pass",
+# Argument names that carry a secret. Matched against the SEGMENTS of a
+# snake_case / camelCase / UPPER_CASE name, never as substrings: substring
+# matching redacted `key_path`, `keyword`, `author` and `bypass`, and still
+# missed `pwd`, `pat`, `dsn` and `cookie`.
+_SENSITIVE_SEGMENTS = frozenset({
+    "password", "passwords", "passwd", "passphrase", "pass", "pwd", "pw",
+    "secret", "secrets", "token", "pat", "auth", "authorization", "bearer",
+    "credential", "credentials", "cred", "creds", "cookie", "cookies",
+    "dsn", "apikey", "privkey", "privatekey", "accesskey", "secretkey",
+})
+# `key` alone is an ordinary name (state key, registry key); it is a secret
+# only when qualified.
+_SENSITIVE_KEY_QUALIFIERS = frozenset({
+    "api", "private", "priv", "access", "secret", "license", "licence",
+    "signing", "encryption", "ssh", "auth", "master",
+})
+_SENSITIVE_SUFFIXES = (
+    "password", "passwd", "passphrase", "secret", "token", "apikey",
+    "cookie", "credential", "credentials",
 )
+_NAME_SEGMENT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+
+
+def is_sensitive_name(name) -> bool:
+    """True when an argument / variable / header name denotes a secret."""
+    segs = [m.lower() for m in _NAME_SEGMENT_RE.findall(str(name))]
+    for i, seg in enumerate(segs):
+        if seg in _SENSITIVE_SEGMENTS or seg.endswith(_SENSITIVE_SUFFIXES):
+            return True
+        if seg in ("key", "keys") and i and segs[i - 1] in _SENSITIVE_KEY_QUALIFIERS:
+            return True
+        if seg == "id" and i and segs[i - 1] == "session":
+            return True
+    return False
+
 
 # Value-level regex matches for shapes that are credentials regardless of
 # what key they came in under (catches `command="ssh -p ghp_..." too).
@@ -176,7 +211,7 @@ _SENSITIVE_KEY_FRAGMENTS = (
 # non-standard secrets echoed in exception text (custom token formats,
 # passwords, API keys with no distinctive prefix) cannot be recognized
 # here — no regex distinguishes them from ordinary words. Key-based
-# masking (_SENSITIVE_KEY_FRAGMENTS) is the backstop for those; values
+# masking (is_sensitive_name) is the backstop for those; values
 # under innocuous keys with no recognizable shape remain visible.
 _VALUE_SECRET_PATTERNS = (
     re.compile(r"\bghp_[A-Za-z0-9]{30,}\b"),           # GitHub fine-grained PAT prefix
@@ -188,7 +223,35 @@ _VALUE_SECRET_PATTERNS = (
     re.compile(r"\bAIza[A-Za-z0-9_\-]{35}\b"),         # Google API key
     re.compile(r"\bAKIA[A-Z0-9]{16}\b"),               # AWS access key id
     re.compile(r"\bASIA[A-Z0-9]{16}\b"),               # AWS STS key id
+    # A secret argument inside a JSON payload, such as one operation of
+    # sassy_batch. The closing quote may have been cut off by truncation.
+    re.compile(r'"[^"]*(?:password|secret|token|api_key)[^"]*"\s*:\s*"(?:[^"\\]|\\.)*"?', re.IGNORECASE),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----"),
+)
+
+# Shapes where only PART of the match is the secret: group 1 is kept.
+_VALUE_SECRET_KEEP_PREFIX = (
+    # scheme://user:password@host
+    re.compile(r"(://[^/\s:@]*:)[^@\s/]+(?=@)"),
+    # Credential-bearing HTTP headers, in a header line, a curl -H argument
+    # or a JSON object. The value runs to the closing quote or line end.
+    re.compile(
+        r"((?:proxy-)?authorization|(?:set-)?cookie|x-api-key|x-auth-token)"
+        r"(\\?[\"']?\s*[:=]\s*\\?[\"']?)[^\"'\n\\]+",
+        re.IGNORECASE,
+    ),
+    # --password VALUE / --token=VALUE style flags
+    re.compile(
+        r"(--?(?:password|passwd|passphrase|token|secret|api[-_]?key)(?:=|\s+))"
+        r"(?:\"[^\"]*\"|'[^']*'|\S+)",
+        re.IGNORECASE,
+    ),
+    # NAME_TOKEN=value / $env:API_KEY = "value" assignments
+    re.compile(
+        r"(\b\w*(?:password|passwd|secret|token|api_?key|credentials?)\w*\s*=\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -198,7 +261,53 @@ def _redact_value(value) -> str:
     s = str(value)
     for pat in _VALUE_SECRET_PATTERNS:
         s = pat.sub("***REDACTED***", s)
+    for pat in _VALUE_SECRET_KEEP_PREFIX:
+        s = pat.sub(lambda m: "".join(g for g in m.groups() if g) + "***REDACTED***", s)
     return s
+
+
+def _redact_headers(value):
+    """Redact credential header values in a dict or a JSON-object string."""
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return _redact_value(value)
+        if not isinstance(parsed, dict):
+            return _redact_value(value)
+        return json.dumps(_redact_headers(parsed))
+    if isinstance(value, dict):
+        return {
+            k: ("***REDACTED***" if is_sensitive_name(k) or str(k).lower() == "x-api-key"
+                else _redact_value(v))
+            for k, v in value.items()
+        }
+    return _redact_value(value)
+
+
+def redact_args(args: dict) -> dict:
+    """Redact one tool call's arguments, by name and by value.
+
+    Shared by server.audit_tool and log_tool_call. Returns the original
+    value when nothing in it needed masking, so callers keep its type.
+    """
+    names = [args.get(k) for k in ("name", "key", "variable", "var") if isinstance(args.get(k), str)]
+    sibling_sensitive = any(is_sensitive_name(n) for n in names)
+    out: dict = {}
+    for k, v in args.items():
+        k_lower = str(k).lower()
+        if is_sensitive_name(k):
+            out[k] = "***REDACTED***"
+        elif sibling_sensitive and k_lower in ("value", "val", "new_value"):
+            # sassy_env_set(name="API_TOKEN", value=<the secret>)
+            out[k] = "***REDACTED***"
+        elif k_lower == "headers":
+            out[k] = _redact_headers(v)
+        else:
+            s = str(v)
+            red = _redact_value(s)
+            out[k] = v if red == s else red
+    return out
 
 
 def _mask_args(args: dict) -> dict:
@@ -209,12 +318,8 @@ def _mask_args(args: dict) -> dict:
     can't accidentally write a raw password into audit.log.
     """
     out: dict = {}
-    for k, v in args.items():
-        k_lower = str(k).lower()
-        if any(frag in k_lower for frag in _SENSITIVE_KEY_FRAGMENTS):
-            out[k] = "***REDACTED***"
-            continue
-        s = _redact_value(v)
+    for k, v in redact_args(args).items():
+        s = str(v)
         if len(s) > 200:
             s = s[:200] + "...(truncated)"
         out[k] = s
@@ -267,6 +372,19 @@ def log_tool_call(tool_name: str, args: dict, elapsed_ms: int = 0, error: str | 
         pass  # Don't let logging failures break tools
 
 
+# Rows one audit read may return. `lines[-0:]` is the whole list, so an
+# unclamped count=0 returned the entire 10 MB log.
+_MAX_READ_ROWS = 1000
+
+
+def _clamp_count(count) -> int:
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        n = 50
+    return max(1, min(n, _MAX_READ_ROWS))
+
+
 def register(server):
     @server.tool()
     def sassy_audit_log(count: int = 50) -> str:
@@ -279,6 +397,7 @@ def register(server):
         except OSError as e:
             return f"Error reading audit log: {e}"
 
+        count = _clamp_count(count)
         recent = lines[-count:] if len(lines) > count else lines
         return "\n".join(recent)
 
@@ -293,6 +412,7 @@ def register(server):
         except OSError as e:
             return f"Error reading audit log: {e}"
 
+        count = _clamp_count(count)
         needle = keyword.lower()
         matches = [line for line in lines if needle in line.lower()]
         recent = matches[-count:] if len(matches) > count else matches
@@ -335,7 +455,7 @@ def register(server):
         if not rows:
             return "No pattern_block / pattern_bypass entries yet"
 
-        rows = rows[-count:]
+        rows = rows[-_clamp_count(count):]
         out = []
         for r in rows:
             out.append(

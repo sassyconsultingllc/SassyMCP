@@ -38,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +52,7 @@ from sassymcp._jobctl import ProcessJob, terminate_tree
 HEALTH_INTERVAL = 3.0
 READINESS_TIMEOUT = 3.0
 READINESS_FAILS_TO_UNHEALTHY = 3
+STARTUP_GRACE = 30.0      # after a (re)start, failed probes don't count this long
 BACKOFF_BASE = 1.0
 BACKOFF_CAP = 60.0
 MAX_RESTARTS = 5          # consecutive restarts before a child is marked FAILED
@@ -66,6 +68,9 @@ class ChildSpec:
     cwd: str | None = None
     readiness_url: str | None = None  # bridge: catch hung-but-alive
     enabled: bool = True
+    # Re-evaluated at every (re)start, so a probe URL that depends on
+    # config the child reads itself (host/port) follows a config change.
+    readiness_url_fn: Callable[[], str | None] | None = None
 
 
 @dataclass
@@ -80,7 +85,7 @@ class _Child:
     consecutive_health_fails: int = 0
     last_ok_epoch: float = 0.0
     next_attempt_epoch: float = 0.0
-    readiness: str = "unknown"        # ready | unresponsive | n/a | unknown
+    readiness: str = "unknown"        # ready | starting | unresponsive | n/a | unknown
 
 
 def _proc_create_time(pid: int) -> float | None:
@@ -216,6 +221,12 @@ class Supervisor:
     # ── child lifecycle ────────────────────────────────────────────────
     def _start_child(self, child: _Child) -> None:
         spec = child.spec
+        if spec.readiness_url_fn is not None:
+            try:
+                spec.readiness_url = spec.readiness_url_fn()
+            except Exception as e:
+                _log(f"[{spec.role}] could not resolve readiness url "
+                     f"(keeping {spec.readiness_url}): {e}")
         env = {**os.environ, **(spec.env or {})}
         try:
             proc = subprocess.Popen(
@@ -293,6 +304,11 @@ class Supervisor:
                     child.readiness = "ready"
                     child.consecutive_health_fails = 0
                     child.last_ok_epoch = now
+                elif (now - child.started_epoch) < STARTUP_GRACE:
+                    # Still booting (cold imports, AV scan of a onefile
+                    # exe): a refused probe is not a hang yet. Liveness
+                    # above still catches a child that dies during boot.
+                    child.readiness = "starting"
                 else:
                     child.consecutive_health_fails += 1
                     child.readiness = "unresponsive"
@@ -407,6 +423,7 @@ class Supervisor:
                 pass
 
     def run(self) -> int:
+        exit_code = 0
         self._acquire_pidfile()
         self._install_signals()
         # clear any stale command from a prior run
@@ -430,10 +447,24 @@ class Supervisor:
                     break
                 self._tick()
                 self._write_registry()
+                if self._all_failed():
+                    # Nothing left to supervise and nothing will be retried:
+                    # idling here looked "running" to a service manager
+                    # forever. Exit non-zero so it can alert or restart us.
+                    roles = ", ".join(c.spec.role for c in self.children.values()
+                                      if c.spec.enabled)
+                    _log(f"every managed child has FAILED ({roles}) after "
+                         f"{MAX_RESTARTS} restarts — supervisor exiting with code 1")
+                    exit_code = 1
+                    break
                 self._stop.wait(HEALTH_INTERVAL)
         finally:
             self.shutdown()
-        return 0
+        return exit_code
+
+    def _all_failed(self) -> bool:
+        enabled = [c for c in self.children.values() if c.spec.enabled]
+        return bool(enabled) and all(c.state == "failed" for c in enabled)
 
     def shutdown(self) -> None:
         _log("draining children")
@@ -459,14 +490,37 @@ def _log(msg: str) -> None:
     print(f"[supervise] {msg}", flush=True)
 
 
-def _bridge_cmd(host: str, port: int) -> list[str]:
+def _bind_flags(host: str | None, port: int | None) -> list[str]:
+    flags: list[str] = []
+    if host:
+        flags += ["--host", host]
+    if port is not None:
+        flags += ["--port", str(port)]
+    return flags
+
+
+def _bridge_cmd(host: str | None, port: int | None) -> list[str]:
     """Reconstruct how to launch the bridge the same way we were launched:
-    frozen exe -> [exe, --http ...]; dev -> [python, -m sassymcp.server, ...]."""
+    frozen exe -> [exe, --http ...]; dev -> [python, -m sassymcp.server, ...].
+
+    --host/--port are passed ONLY when given explicitly to the supervisor.
+    Pinning the resolved values made them win over env/config in the child
+    forever, so a config change never applied under supervise."""
     if getattr(sys, "frozen", False):
         base = [sys.executable]
     else:
         base = [sys.executable, "-m", "sassymcp.server"]
-    return [*base, "--http", "--host", host, "--port", str(port)]
+    return [*base, "--http", *_bind_flags(host, port)]
+
+
+def _readiness_url(host: str | None, port: int | None) -> str:
+    """The bridge's probe URL, resolved the way the bridge itself resolves
+    its bind (explicit flags > env > config > defaults), from fresh config."""
+    from sassymcp._httpbind import resolve_http_bind
+    from sassymcp.modules import runtime_config
+    runtime_config.reload()
+    bind = resolve_http_bind(argv=_bind_flags(host, port))
+    return f"http://{bind.host}:{bind.port}/mcp"
 
 
 def _build_specs(args) -> list[ChildSpec]:
@@ -477,7 +531,7 @@ def _build_specs(args) -> list[ChildSpec]:
         # handoff rather than re-exec itself (the supervisor owns respawn and
         # would race us for the port).
         env={"SASSYMCP_LOAD_ALL": "1", "SASSYMCP_SUPERVISED": "1"},
-        readiness_url=f"http://{args.host}:{args.port}/mcp",
+        readiness_url_fn=lambda: _readiness_url(args.host, args.port),
     )]
     if args.tunnel_mode == "managed":
         specs.append(ChildSpec(
@@ -518,12 +572,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     if args.action == "start":
-        # Resolve the effective bind the same way the server does, so the
-        # readiness probe and the child command pin the real port.
-        from sassymcp._httpbind import resolve_http_bind
-        _base = resolve_http_bind(argv=[])
-        args.host = args.host or _base.host
-        args.port = args.port if args.port is not None else _base.port
+        # args.host/args.port stay None unless given here: the child then
+        # resolves its own bind (env > config > defaults) at every start,
+        # and the readiness probe is re-resolved the same way each time.
         specs = _build_specs(args)
         sup = Supervisor(specs, restart=not args.no_restart, adopt_self=True)
         try:
@@ -576,7 +627,8 @@ def _cmd_status() -> int:
     print(json.dumps(data, indent=2))
     children = data.get("children", [])
     healthy = running and all(
-        c.get("state") == "running" and c.get("readiness") in ("ready", "n/a", "unknown")
+        c.get("state") == "running"
+        and c.get("readiness") in ("ready", "starting", "n/a", "unknown")
         for c in children
     ) if children else running
     return 0 if healthy else 1

@@ -30,6 +30,7 @@ body) -> (status, obj) — so it is unit-testable without binding a socket.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -166,7 +167,14 @@ def rotate_panel_token() -> str:
 def _token_ok(provided: str | None) -> bool:
     if not provided:
         return False
-    return secrets.compare_digest(provided, panel_token())
+    # Compare bytes: compare_digest raises TypeError on a non-ASCII str, and
+    # http.server hands header values over as latin-1 text, so any client
+    # could turn the auth check into a traceback. surrogatepass keeps every
+    # possible str encodable.
+    return hmac.compare_digest(
+        provided.encode("utf-8", "surrogatepass"),
+        panel_token().encode("utf-8", "surrogatepass"),
+    )
 
 
 # ── Data access ───────────────────────────────────────────────────────
@@ -648,18 +656,69 @@ def _provided_token(handler: BaseHTTPRequestHandler, query: dict) -> str | None:
     return None
 
 
+_MAX_BODY_BYTES = 1 << 20  # 1 MiB; panel POST bodies are a few hundred bytes
+_LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
+def _host_ok(host_header: str | None, port: int) -> bool:
+    """DNS-rebinding defense: the browser must have addressed the panel by a
+    loopback name and its real port. A rebinding page reaches 127.0.0.1 under
+    the attacker's hostname, which shows up here."""
+    host = (host_header or "").strip().lower()
+    if not host:
+        return False
+    if host in {f"{name}:{port}" for name in _LOOPBACK_NAMES}:
+        return True
+    return port == 80 and host in _LOOPBACK_NAMES
+
+
+def _same_origin_ok(headers, port: int) -> bool:
+    """False when a browser says the request comes from another site.
+
+    Non-browser clients send neither header and are judged by the token.
+    """
+    site = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if site and site not in ("same-origin", "none"):
+        return False
+    origin = (headers.get("Origin") or "").strip().lower()
+    if origin and origin not in {f"http://{name}:{port}" for name in _LOOPBACK_NAMES}:
+        return False
+    return True
+
+
+def _csp(nonce: str | None = None) -> str:
+    """The panel's Content-Security-Policy. The page gets a per-response
+    nonce for its one <script> and one <style>; everything else gets nothing."""
+    if nonce is None:
+        return "default-src 'none'; frame-ancestors 'none'"
+    return ("default-src 'none'; "
+            f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+            "img-src data:; connect-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
 class _PanelHandler(BaseHTTPRequestHandler):
     server_version = "SassyMCPPanel"
+    _nonce: str | None = None
 
     def log_message(self, *a):  # silence stdlib request logging
         pass
+
+    def end_headers(self):
+        # Here rather than in _send so stdlib-generated responses
+        # (send_error: 400/501/...) carry the same headers.
+        self.send_header("Content-Security-Policy", _csp(self._nonce))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self._nonce = None
+        super().end_headers()
 
     def _send(self, status: int, body: bytes, ctype: str):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -669,16 +728,28 @@ class _PanelHandler(BaseHTTPRequestHandler):
     def _json(self, status: int, obj: dict):
         self._send(status, json.dumps(obj).encode("utf-8"), "application/json")
 
+    def _host_guard(self) -> bool:
+        if _host_ok(self.headers.get("Host"), self.server.server_address[1]):
+            return True
+        self._json(403, {"error": "Host header is not this panel's loopback address"})
+        return False
+
     def do_GET(self):
+        if not self._host_guard():
+            return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
-        token = _provided_token(self, query)
         if parsed.path in ("/", "/index.html"):
-            if not _token_ok(token):
-                self._send(403, _AUTH_HINT.encode("utf-8"), "text/html; charset=utf-8")
-                return
-            self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            # The page is static and holds no secrets, so it is served
+            # without a token: it takes the token from ?token= once (then
+            # strips it from the address bar) or asks for it, keeps it in
+            # sessionStorage, and sends it only as X-Panel-Token. Every
+            # /api call below is token-gated.
+            self._nonce = secrets.token_urlsafe(18)
+            page = INDEX_HTML.replace("__CSP_NONCE__", self._nonce)
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
             return
+        token = _provided_token(self, query)
         if parsed.path.startswith("/api/"):
             if not _token_ok(token):
                 self._json(403, {"error": "missing or bad token"})
@@ -689,6 +760,14 @@ class _PanelHandler(BaseHTTPRequestHandler):
         self._send(404, b"not found", "text/plain")
 
     def do_POST(self):
+        # The body is never read on the refusal paths below, so the
+        # connection cannot be reused.
+        self.close_connection = True
+        if not self._host_guard():
+            return
+        if not _same_origin_ok(self.headers, self.server.server_address[1]):
+            self._json(403, {"error": "cross-site request refused"})
+            return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         token = _provided_token(self, query)
@@ -698,13 +777,29 @@ class _PanelHandler(BaseHTTPRequestHandler):
         if not _token_ok(token):
             self._json(403, {"error": "missing or bad token"})
             return
+        # Clamp before reading: rfile.read(-1) waits for EOF and a huge
+        # value waits for bytes that never come; either parks this thread.
         try:
             length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._json(400, {"error": "bad Content-Length"})
+            return
+        if length < 0:
+            self._json(400, {"error": "bad Content-Length"})
+            return
+        if length > _MAX_BODY_BYTES:
+            self._json(413, {"error": f"body larger than {_MAX_BODY_BYTES} bytes"})
+            return
+        try:
             raw = self.rfile.read(length) if length else b"{}"
             body = json.loads(raw or b"{}")
         except (ValueError, json.JSONDecodeError):
             self._json(400, {"error": "body must be JSON"})
             return
+        if not isinstance(body, dict):
+            self._json(400, {"error": "body must be a JSON object"})
+            return
+        self.close_connection = False
         # Actor identity for the audit trail: the panel has a single bearer
         # token, so the best available identity is how it was presented.
         actor = "panel:" + ("header" if self.headers.get("X-Panel-Token") else "query")
@@ -790,12 +885,12 @@ def panel_info(port: int | None = None) -> dict:
     port (which may differ from `port` if the preferred one was taken);
     otherwise falls back to `port` (or the default) as a best guess.
 
-    The `url` embeds the token as ?token= for convenience (bookmarks, the
-    auth-hint page). That query-string form is deprecated: prefer sending
-    the token in the X-Panel-Token header, which the panel UI itself uses.
-    The query path stays accepted for backward compatibility, and its use
-    is logged as a warning by the request handler. Never log or print this
-    tokenized URL — use panel_base_url() for anything that lands in logs.
+    The `url` embeds the token as ?token= as a one-time bootstrap link: on
+    first load the page moves the token into sessionStorage, strips it from
+    the address bar, and from then on sends it only in the X-Panel-Token
+    header. ?token= on /api calls is deprecated (still accepted, logged as
+    a warning). Never log or print this tokenized URL — use
+    panel_base_url() for anything that lands in logs.
     """
     tok = panel_token()
     p = current_port() or coerce_port(DEFAULT_PORT if port is None else port)
@@ -806,22 +901,23 @@ def is_running() -> bool:
     return _server is not None
 
 
-_AUTH_HINT = (
-    "<!doctype html><meta charset=utf-8><body style='font-family:system-ui;"
-    "background:#0d1117;color:#c9d1d9;padding:2rem'>"
-    "<h2>SassyMCP Control Panel</h2><p>Send your panel token in the "
-    "<code>X-Panel-Token</code> header (or append <code>?token=...</code>, "
-    "deprecated). Find it via <code>sassy_panel url</code> "
-    "or in <code>~/.sassymcp/control_panel.token</code>.</p></body>"
-)
-
-# The single-page UI. Vanilla JS, no external deps (CSP-clean). It reads the
-# token from the URL and sends it as X-Panel-Token on every API call.
+# The single-page UI. Vanilla JS, no external deps, no inline style or event
+# attributes (the CSP allows only the nonce'd <style> and <script>). It takes
+# the token from ?token= once, moves it into sessionStorage, strips it from
+# the address bar, and sends it only as X-Panel-Token.
 INDEX_HTML = r"""<!doctype html>
 <html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>SassyMCP Control Panel</title>
-<style>
+<style nonce="__CSP_NONCE__">
+  [hidden]{display:none!important}
+  .m0{margin:0}.wauto{width:auto}.fnone{flex:none}.mt5{margin-top:.5rem}.mt6{margin-top:.6rem}
+  h3.h3a{margin:.25rem 0}h3.h3b{margin:1.25rem 0 .25rem}
+  button.act.green{background:#238636;color:#fff}button.act.plain{background:transparent;color:var(--fg);border:1px solid var(--line)}
+  label.profrow{display:flex;gap:.5rem;align-items:baseline;margin:.45rem 0;cursor:pointer}
+  label.grouprow{display:inline-flex;gap:.35rem;align-items:center;margin:.25rem .6rem .25rem 0;font-size:.82rem;color:var(--fg)}
+  .overlay{position:fixed;inset:0;background:rgba(1,4,9,.8);display:flex;align-items:center;justify-content:center;z-index:10}
+  .dialog{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:1rem 1.25rem;max-width:520px;width:90%}
   :root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
   *{box-sizing:border-box}
   body{margin:0;font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
@@ -893,7 +989,7 @@ INDEX_HTML = r"""<!doctype html>
 <main class=wide>
   <section class="pane active" id=events>
     <div class=row><button class=act id=refresh>Refresh</button>
-      <label style="margin:0">auto every 5s <input type=checkbox id=auto style="width:auto"></label></div>
+      <label class=m0>auto every 5s <input type=checkbox id=auto class=wauto></label></div>
     <table><thead><tr><th>time</th><th>event</th><th>tool</th><th>detail</th></tr></thead>
       <tbody id=evrows></tbody></table>
   </section>
@@ -910,20 +1006,20 @@ INDEX_HTML = r"""<!doctype html>
   </section>
 
   <section class=pane id=rules>
-    <h3 style="margin:.25rem 0">Built-in classifiers <span class=hint>(read-only — what the shell gates by default)</span></h3>
+    <h3 class=h3a>Built-in classifiers <span class=hint>(read-only — what the shell gates by default)</span></h3>
     <div id=classifiers></div>
-    <h3 style="margin:1.25rem 0 .25rem">Your allow / ask / deny rules</h3>
+    <h3 class=h3b>Your allow / ask / deny rules</h3>
     <p class=hint>First match wins, evaluated before the mode default.
       Fields: action (allow|ask|deny), and any of tool (glob), path (glob), command (regex).</p>
     <div id=rulelist></div>
     <label>Add rule (JSON)</label>
     <textarea id=newrule placeholder='{"action":"deny","tool":"sassy_shell","command":"rm"}'></textarea>
     <div class=row><button class=act id=addrule>Add rule</button>
-      <button class=act id=saverules style="background:#238636;color:#fff">Save all rules</button></div>
+      <button class="act green" id=saverules>Save all rules</button></div>
   </section>
 
   <section class=pane id=profiles>
-    <h3 style="margin:.25rem 0">Tool profile <span class=hint>(session-scoped — resets to Full Access on restart)</span></h3>
+    <h3 class=h3a>Tool profile <span class=hint>(session-scoped — resets to Full Access on restart)</span></h3>
     <p class=hint>A profile gates which tools this session can see
       (<code>tools/list</code>) and call (<code>tools/call</code>), including
       fan-out through <code>sassy_batch</code>. Switching is human-only —
@@ -931,7 +1027,7 @@ INDEX_HTML = r"""<!doctype html>
       own tool set. Moving to a broader tool set is an explicit,
       audit-logged escalation.</p>
     <div id=proflist></div>
-    <div id=profgroups style="margin-top:.5rem"></div>
+    <div id=profgroups class=mt5></div>
     <div class=row><button class=act id=applyprofile>Apply profile</button>
       <span class=hint id=profactive></span></div>
   </section>
@@ -944,18 +1040,54 @@ INDEX_HTML = r"""<!doctype html>
   <section class=pane id=screen><div class=cards id=cards-screen></div></section>
 </main>
 <div class=toast id=toast></div>
-<script>
-const TOKEN = new URLSearchParams(location.search).get('token') || '';
-const H = {'X-Panel-Token':TOKEN,'Content-Type':'application/json'};
+<div class=overlay id=authbox hidden><div class=dialog>
+  <p><b>Panel token needed.</b> Paste the token from <code>sassy_panel url</code>
+    or <code>~/.sassymcp/control_panel.token</code>. It stays in this tab only.</p>
+  <input type=password id=authinput autocomplete=off>
+  <div><button class=act id=authok>Unlock</button></div>
+</div></div>
+<div class=overlay id=confirmbox hidden><div class=dialog>
+  <p id=confirmmsg></p>
+  <label for=confirminput>Type YES to confirm</label>
+  <input id=confirminput autocomplete=off>
+  <div class=row><button class=act id=confirmok>Confirm</button>
+    <button class="act plain" id=confirmcancel>Cancel</button></div>
+</div></div>
+<script nonce="__CSP_NONCE__">
+// Token: taken from ?token= once, then kept in sessionStorage (this tab only)
+// and removed from the address bar, so it does not stay in history, a
+// bookmark, or a Referer. It is only ever sent as the X-Panel-Token header.
+const TOKEN_KEY='sassymcpPanelToken';
+let TOKEN='';
+try{TOKEN=sessionStorage.getItem(TOKEN_KEY)||'';}catch(e){}
+(function(){const qs=new URLSearchParams(location.search);const t=qs.get('token');
+  if(t===null)return;
+  if(t){TOKEN=t;try{sessionStorage.setItem(TOKEN_KEY,t);}catch(e){}}
+  qs.delete('token');const rest=qs.toString();
+  history.replaceState(null,'',location.pathname+(rest?'?'+rest:'')+location.hash);})();
 let RULES = [];
 function toast(m,err){const t=document.getElementById('toast');t.textContent=m;t.className='toast show'+(err?' err':'');setTimeout(()=>t.className='toast',2200);}
-async function api(path,method,body){
-  const r=await fetch('/api'+path,{method:method||'GET',headers:H,body:body?JSON.stringify(body):undefined});
+function needToken(){document.getElementById('authbox').hidden=false;document.getElementById('authinput').focus();}
+async function call(path,method,body){
+  const r=await fetch('/api'+path,{method:method||'GET',headers:{'X-Panel-Token':TOKEN,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   const j=await r.json().catch(()=>({}));
-  if(!r.ok){toast(j.error||('HTTP '+r.status),true);throw new Error(j.error||r.status);}
-  return j;
+  if(r.status===403&&j.error==='missing or bad token')needToken();
+  return {ok:r.ok,status:r.status,j:j};
 }
-function esc(s){return (s==null?'':String(s)).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+async function api(path,method,body){
+  const r=await call(path,method,body);
+  if(!r.ok){toast(r.j.error||('HTTP '+r.status),true);throw new Error(r.j.error||r.status);}
+  return r.j;
+}
+// A dangerous change is only sent with confirm:'YES' after the person at the
+// keyboard has typed YES here. Resolves true only for that exact word.
+function askYes(message){return new Promise(resolve=>{
+  const box=document.getElementById('confirmbox'),inp=document.getElementById('confirminput');
+  document.getElementById('confirmmsg').textContent=message;inp.value='';box.hidden=false;inp.focus();
+  const done=v=>{box.hidden=true;resolve(v);};
+  document.getElementById('confirmok').onclick=()=>done(inp.value==='YES');
+  document.getElementById('confirmcancel').onclick=()=>done(false);});}
+function esc(s){return (s==null?'':String(s)).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 // tabs
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
@@ -984,19 +1116,26 @@ let autoTimer=null;
 document.getElementById('auto').onchange=e=>{if(e.target.checked){autoTimer=setInterval(loadEvents,5000);}else{clearInterval(autoTimer);}};
 // settings
 const MODE_HINTS={strict:'Block destructive patterns everywhere.',confirm:'Destructive patterns need a confirm token.',sandbox:'Relaxed inside the jail; anything outside the roots is refused.',bypass:'Allow everything except protected paths.','':'Derive from the legacy destructiveAction setting.'};
+let CUR_MODE='';
 async function loadSettings(){const s=await api('/settings');
   const sel=document.getElementById('setmode');
   sel.innerHTML=['',...s.valid_modes].map(m=>'<option value="'+m+'">'+(m||'(unset — derived)')+'</option>').join('');
-  sel.value=s['permission.mode']||'';
+  sel.value=s['permission.mode']||'';CUR_MODE=sel.value;
   document.getElementById('modehint').textContent=MODE_HINTS[sel.value]||'';
   document.getElementById('roots').value=(s.sandboxRoots||[]).join('\n');
   document.getElementById('destr').value=s['interceptor.destructiveAction']||'block';}
 document.getElementById('setmode').onchange=e=>{document.getElementById('modehint').textContent=MODE_HINTS[e.target.value]||'';};
 document.getElementById('savesettings').onclick=async()=>{
   const roots=document.getElementById('roots').value.split('\n').map(x=>x.trim()).filter(Boolean);
-  // confirm:'YES' is required by the server whenever mode is bypass (trust-tier
-  // parity with the sassy_permission MCP tool); harmless for other settings.
-  await api('/settings','POST',{mode:document.getElementById('setmode').value,sandboxRoots:roots,destructiveAction:document.getElementById('destr').value,confirm:'YES'});
+  const body={sandboxRoots:roots,destructiveAction:document.getElementById('destr').value};
+  const mode=document.getElementById('setmode').value;
+  // The server requires confirm:'YES' to enter bypass mode. It is sent only
+  // after the human typed YES; an unchanged mode is not re-sent at all.
+  if(mode!==CUR_MODE){body.mode=mode;
+    if(mode==='bypass'){
+      if(!await askYes('Switch to BYPASS mode? Every destructive command will run without a block or a confirm step (protected paths excepted).')){toast('Not confirmed; nothing saved',true);return;}
+      body.confirm='YES';}}
+  await api('/settings','POST',body);
   toast('Settings saved');loadStatus();loadSettings();};
 // rules
 function renderRules(){document.getElementById('rulelist').innerHTML=RULES.map((r,i)=>
@@ -1012,8 +1151,8 @@ async function loadClassifiers(){const c=await api('/classifiers');
   const pt=Object.entries(c.pattern_tiers||{}).map(([k,v])=>'<tr><td class=cmd>'+esc(k)+'</td><td>'+tierTag(v)+'</td></tr>').join('');
   document.getElementById('classifiers').innerHTML=
     '<p class=hint>Delete keywords (auto-staged to _DELETE_ when leading):</p><div class=row>'+kw+'</div>'+
-    '<p class=hint style="margin-top:.6rem">Always-blocked, every mode (catastrophic):</p><div class=row>'+hb+' '+wb+'</div>'+
-    '<p class=hint style="margin-top:.6rem">Tiered regex patterns:</p><table><tbody>'+pt+'</tbody></table>';}
+    '<p class="hint mt6">Always-blocked, every mode (catastrophic):</p><div class=row>'+hb+' '+wb+'</div>'+
+    '<p class="hint mt6">Tiered regex patterns:</p><table><tbody>'+pt+'</tbody></table>';}
 async function loadRules(){const {rules}=await api('/rules');RULES=rules||[];renderRules();}
 document.getElementById('addrule').onclick=()=>{try{const r=JSON.parse(document.getElementById('newrule').value);
   if(!['allow','ask','deny'].includes((r.action||'').toLowerCase())){toast('action must be allow|ask|deny',true);return;}
@@ -1027,8 +1166,8 @@ function renderProfiles(){
   const act=PROF.profiles.find(p=>p.name===PROF.active);
   document.getElementById('profactive').textContent='Active: '+(act?act.title:PROF.active);
   document.getElementById('proflist').innerHTML=PROF.profiles.map(p=>
-    '<label style="display:flex;gap:.5rem;align-items:baseline;margin:.45rem 0;cursor:pointer">'+
-    '<input type=radio name=prof value="'+esc(p.name)+'"'+(p.name===SEL?' checked':'')+' style="width:auto;flex:none">'+
+    '<label class=profrow>'+
+    '<input type=radio name=prof value="'+esc(p.name)+'"'+(p.name===SEL?' checked':'')+' class="wauto fnone">'+
     '<span><b>'+esc(p.title)+'</b>'+(p.name===PROF.active?' <span class="tag allow">active</span>':'')+
     ' <span class=hint>'+(p.tool_count==null?'':p.tool_count+' tools · ')+esc(p.description)+'</span></span></label>').join('');
   document.querySelectorAll('input[name=prof]').forEach(r=>r.onchange=()=>{SEL=r.value;renderProfGroups();});
@@ -1039,8 +1178,8 @@ function renderProfGroups(){
   if(!p){host.innerHTML='';return;}
   if(p.name==='custom'){
     host.innerHTML='<p class=hint>Tick the groups this session may use. <b>meta</b> is always on (introspection).</p><div class=row>'+
-      PROF.groups.map(g=>'<label style="display:inline-flex;gap:.35rem;align-items:center;margin:.25rem .6rem .25rem 0;font-size:.82rem;color:var(--fg)">'+
-      '<input type=checkbox data-g="'+esc(g.name)+'" style="width:auto"'+(g.name==='meta'?' checked disabled':(CUSTOM_GROUPS.includes(g.name)?' checked':''))+' title="'+esc(g.description)+'">'+esc(g.name)+'</label>').join('')+'</div>';
+      PROF.groups.map(g=>'<label class=grouprow>'+
+      '<input type=checkbox data-g="'+esc(g.name)+'" class=wauto'+(g.name==='meta'?' checked disabled':(CUSTOM_GROUPS.includes(g.name)?' checked':''))+' title="'+esc(g.description)+'">'+esc(g.name)+'</label>').join('')+'</div>';
     host.querySelectorAll('input[data-g]').forEach(c=>c.onchange=()=>{
       CUSTOM_GROUPS=[...host.querySelectorAll('input[data-g]:checked')].map(x=>x.dataset.g);});
   }else if(p.name==='readonly'){
@@ -1051,12 +1190,17 @@ function renderProfGroups(){
   }
 }
 document.getElementById('applyprofile').onclick=async()=>{
-  // confirm:'YES' is always sent; the server only *requires* it when the
-  // switch would expose currently-hidden tools (escalation), mirroring
-  // the settings pane's bypass-mode pattern.
-  const body={profile:SEL,confirm:'YES'};
+  // Sent without confirm first. The server answers confirm_required when
+  // the switch would expose currently-hidden tools (escalation); only then,
+  // and only after the human typed YES, is it re-sent with confirm:'YES'.
+  const body={profile:SEL};
   if(SEL==='custom')body.groups=CUSTOM_GROUPS.filter(g=>g!=='meta');
-  const r=await api('/profile','POST',body);
+  let res=await call('/profile','POST',body);
+  if(!res.ok&&res.j.confirm_required){
+    if(!await askYes(res.j.error||'This switch exposes more tools to the session.')){toast('Not confirmed; profile unchanged',true);return;}
+    body.confirm='YES';res=await call('/profile','POST',body);}
+  if(!res.ok){toast(res.j.error||('HTTP '+res.status),true);return;}
+  const r=res.j;
   const act=r.profiles.find(p=>p.name===r.active);
   toast('Profile: '+r.active+' ('+(act&&act.tool_count!=null?act.tool_count+' tools':'')+')');
   loadProfiles();};
@@ -1120,7 +1264,11 @@ function buildPane(pane){
 }
 async function showPane(pane){await ensureCatalog();buildPane(pane);}
 // init
-loadStatus();loadEvents();loadSettings();loadClassifiers();loadRules();loadProfiles();
+function init(){[loadStatus,loadEvents,loadSettings,loadClassifiers,loadRules,loadProfiles].forEach(f=>f().catch(()=>{}));}
+document.getElementById('authok').onclick=()=>{const v=document.getElementById('authinput').value.trim();
+  if(!v)return;TOKEN=v;try{sessionStorage.setItem(TOKEN_KEY,v);}catch(e){}
+  document.getElementById('authinput').value='';document.getElementById('authbox').hidden=true;init();};
+if(TOKEN)init();else needToken();
 </script>
 </body></html>
 """

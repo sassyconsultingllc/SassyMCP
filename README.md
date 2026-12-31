@@ -7,9 +7,9 @@
 
 **One MCP server to replace them all.**
 
-**278 tools | 39 modules | 18 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
+**310 tools | 42 modules | 19 tool groups | Replaces 75+ MCP servers | ~35MB standalone exe**
 
-*Last updated: 2026-11-08 — v1.18.0 | Apache-2.0, every tool included*
+*Current version: v1.21.2 | Apache-2.0, every tool included*
 
 Compatible with Claude Desktop, Grok Desktop, Cursor, Windsurf, and any MCP client.
 
@@ -53,7 +53,7 @@ SassyMCP replaces **75+ individual MCP servers** — including [Desktop Commande
 
 ## Licensing
 
-**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 278 tools; there is no free/pro split and nothing is gated.
+**SassyMCP is open source under the [Apache License 2.0](LICENSE).** Use it at home, at work, on client projects, in a company, in your own products. Modify it, redistribute it, fork it. Everyone runs the same build with all 310 tools; there is no free/pro split and nothing is gated.
 
 Apache-2.0 also gives you an explicit patent grant from the contributors, and asks that redistributions keep the [LICENSE](LICENSE) and [NOTICE](NOTICE) files. Plain-English details are in [LICENSING.md](LICENSING.md).
 
@@ -125,6 +125,8 @@ The supervisor owns the runtime tree and makes it self-healing and **orphan-proo
 | **Vision** | 8 | v020 | Screen capture, OCR, dynamic glance/watch/diff |
 | **AppLauncher** | 6 | v020 | Launch apps, focus/close/resize/snap windows |
 | **WebInspector** | 5 | v020 | Security headers, URL screenshots, tech stack detection |
+| **Browser** | 15 | browser | Drive a separate browser directly: read pages, click, type, upload, tabs |
+| **SassyBrowser** | 13 | browser | Drive the Sassy Browser you have open, with your signed-in session |
 | **Crosslink** | 7 | v020 | Cross-session messaging via HTTP API + SQLite |
 | **Coordination** | 4 | v020 | Multi-agent coordination board and peer delegation |
 | **Linux** | 1 | linux | Remote SSH execution via plink/OpenSSH |
@@ -132,7 +134,7 @@ The supervisor owns the runtime tree and makes it self-healing and **orphan-proo
 | **Prompts** | 0 | prompts | MCP slash-menu shortcuts (no tools — prompts only) |
 | **SelfMod** | 0 | — | Retired stub — self-modification removed (no tools) |
 
-*Counts generated from the registered tool set (278 tools across 39 modules, 18 groups; the `prompts` group exposes MCP prompts rather than tools).*
+*Counts generated from the registered tool set (310 tools across 42 modules, 19 groups; the `prompts` group exposes MCP prompts rather than tools).*
 
 *Full per-tool reference (generated): [docs/TOOLS.md](docs/TOOLS.md).*
 
@@ -277,8 +279,112 @@ The **Control Panel** is a localhost web UI for all of the above — a live
 event log, the settings/mode editor, and a classifier + rules editor. It
 binds `127.0.0.1` only and needs the per-install token in
 `~/.sassymcp/control_panel.token`. Start it with `sassy_panel start` (or set
-`panel.enabled` / `SASSYMCP_PANEL=1` to launch it at boot), then open the
-printed `http://127.0.0.1:8765/?token=…` URL.
+`panel.enabled` / `SASSYMCP_PANEL=1` to launch it at boot), then run
+`sassy_panel url`: the server prints a sign-in link on its own console. The
+link is for one sign-in: the page takes the token from it, keeps it for that
+browser tab and removes it from the address bar. The token itself stays valid
+until you run `sassy_panel rotate`, so treat the link like a password and do
+not bookmark or share it.
+
+## Keeping your mouse and keyboard
+
+By default the GUI tools use the desktop you are sitting at, so they move your
+mouse and take your focus. An extra workspace does not change that: all
+workspaces share one pointer and one keyboard. Two features avoid it.
+
+**A separate browser** (Windows, macOS, Linux). The `sassy_browser_*` tools
+control Chrome, Chromium, Brave or Edge directly and off-screen. Nothing on
+your desktop moves. It keeps its own profile in `~/.sassymcp/browser`, so it
+reaches only the accounts you sign in to there. `sassy_browser_signin` opens a
+normal window for you to do that by hand. Enable the group with
+`SASSYMCP_GROUPS=...,browser` or `SASSYMCP_LOAD_ALL=1`.
+
+### Sassy Browser
+
+The `sassy_sbrowser_*` tools are the opposite choice: they drive the
+Sassy Browser you already have open, the
+window you are looking at, with the accounts you are signed in to there. Use
+them when the work needs your session or you want to watch it happen. Use
+`sassy_browser_*` when it should stay out of your way and out of your accounts.
+
+They talk to the browser's own MCP socket on this computer
+(`127.0.0.1:9998`), read pages as text and controls, click, type, press keys,
+scroll, take screenshots of the page, and list, open, close and switch tabs.
+They are in the same `browser` tool group.
+
+One-time setup:
+
+1. Start Sassy Browser and finish its first-run setup.
+2. In its MCP Control Center, leave "Let MCP clients connect to this browser" on.
+3. Nothing to copy: SassyMCP reads the browser's token file itself
+   (`mcp_token.txt` in the browser's config folder: `~/.config/SassyBrowser`
+   on Linux, `~/Library/Application Support/SassyBrowser` on macOS,
+   `%APPDATA%\SassyBrowser` on Windows). Both programs must run as the same
+   user. The token is never shown to the model or written to a log.
+
+`sassy_sbrowser_info` checks the link and says what to do when it fails.
+
+What is not exposed, and why: running script in a page, opening local files,
+cookies, the password vault, history search, extension changes and Foreman
+changes. The browser guards the first six with a switch that only you can
+turn on and that turns itself off at every restart, and a tool that works
+only some of the time is worse than none. Reading the Foreman's status is
+exposed; changing settings through it is not.
+
+Limits to know about:
+
+- Every tool acts on the tab in front. Only `sassy_sbrowser_tabs
+  action=activate` brings another tab forward, and you will see it happen.
+- `sassy_sbrowser_open` refuses private and non-web addresses unless
+  `browser.allowPrivate` is set, but only that first address is checked. What
+  the page then loads is up to Sassy Browser's own protections.
+- The browser first proves that it holds the token, and the token is never sent.
+  Versions of Sassy Browser from before that handshake are sent the token,
+  only on this computer, and only until a newer one has been seen.
+- The connection is refused unless the address is this computer. What is said
+  over it is not encrypted, which is safe there and nowhere else.
+- The byte format is checked against the browser's own Rust encoder, and the
+  connection against a stand-in built on the browser's WebSocket library (see
+  `tests/golden/sbwire/`). The tools were also run against a live Sassy
+  Browser window on Linux; Windows and macOS have not been tried.
+
+**A separate desktop** (Linux). GUI tools, and every app and command SassyMCP
+starts, get a virtual screen with its own pointer, keyboard and clipboard.
+
+```bash
+sassymcp desktop enable    # then restart SassyMCP
+sassymcp desktop view      # watch it; add --control to take over
+sassymcp desktop disable
+```
+
+It needs TigerVNC (`apt install tigervnc-standalone-server tigervnc-viewer`)
+or, without the viewer, Xvfb. A window manager such as openbox or xfwm4 is
+used when installed. No network port is opened: the viewer connects through a
+socket only your user can open. If the desktop cannot start, GUI tools refuse
+instead of falling back to your screen. Each SassyMCP process gets its own.
+
+This prevents interference. It is not a sandbox: SassyMCP still runs as you
+and can reach your files. An app that allows one instance per profile, such as
+Firefox, needs a second profile there while it is open on your own desktop.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `desktop.mode` | `shared` | `shared` or `isolated` |
+| `desktop.backend` | `auto` | `xvnc`, `xvfb`, or `xephyr` for a window on your desktop |
+| `desktop.size` | `1600x900` | Screen size |
+| `desktop.wm` | `auto` | Window manager, or `none` |
+| `browser.path` | detect | Browser executable |
+| `browser.profile` | `default` | Profile name; two processes cannot share one |
+| `browser.allowPrivate` | `false` | Allow localhost and LAN pages |
+| `browser.idleMinutes` | `15` | Close when unused; `0` never |
+| `sbrowser.host` | `127.0.0.1` | Where Sassy Browser listens |
+| `sbrowser.port` | `9998` | Its MCP port. At the default, the port the browser wrote down is used |
+| `sbrowser.tokenFile` | detect | Path of the browser's `mcp_token.txt` |
+| `sbrowser.allowRemote` | `false` | Allow an address that is not this computer. The token is not sent, but everything else crosses the network unencrypted |
+
+The four `sbrowser.*` settings cannot be changed with `sassy_set_config`: a
+session that could repoint them could connect you to another listener.
+Change them in `config.json`.
 
 ## Tool profiles
 
@@ -293,7 +399,7 @@ gate.
 | Profile | Tool groups |
 |---------|-------------|
 | `full` | All 18 groups (default on every start) |
-| `developer` | meta, core, infrastructure, utility, github_quick, github_full, v020, memory, persona, setup, updater |
+| `developer` | meta, core, infrastructure, utility, github_quick, github_full, v020, browser, memory, persona, setup, updater |
 | `forensics` | meta, core, infrastructure, forensics, utility, system, memory |
 | `devices` | meta, core, infrastructure, android, iphone, utility, memory |
 | `sysadmin` | meta, core, infrastructure, system, linux, utility, memory, updater |
@@ -332,9 +438,28 @@ Each step is independent and skippable. Just tell the AI "set up SassyMCP" or "l
 | 3 | **SSH / Linux** | `sassy_setup_ssh action="check"` → `action="save" host=... user=... password=...` → `action="test"` | Locates `plink`, stores creds in process env, runs an `echo` round-trip to verify. |
 | 4 | **Optional tools** | `sassy_setup_check_tools` | Scans for `nmap`, `tesseract`, `adb`, `scrcpy`, `plink`, Chrome; reports install URLs for what's missing. |
 | ✓ | **Status check** | `sassy_setup_status` | Shows what's configured, what's still missing, and the action_required hint. Run this any time. |
-| ⚙️ | **Auth tokens** | `sassy_setup_generate_token client_id="claude-desktop"` | Generates a 32-byte URL-safe token for HTTP/tunnel mode and writes `~/.sassymcp/tokens.json`. |
+| ⚙️ | **Auth tokens** | `sassy_setup_generate_token client_id="claude-desktop"` | Generates a 32-byte URL-safe token for HTTP/tunnel mode and writes `~/.sassymcp/tokens.json`. Default scopes are `read,write`, which cannot run shell commands; add `scopes="read,write,admin"` for that. |
 
 Skip any step with `action="skip"` (where supported) — config records the skip so the AI doesn't re-prompt.
+
+#### Token scopes
+
+Over HTTP, each token can do only what its scopes allow. stdio is the local
+user and is not restricted.
+
+| Scope | Allows |
+|---|---|
+| `read` | Tools that only look (files, screen, processes, logs). Any valid token can call these. |
+| `write` | Tools that change things: files, desktop and browser input, GitHub, devices. |
+| `admin` | Shell and sessions (`sassy_shell`, `sassy_session_*`, `sassy_linux_exec`, `sassy_launch_exe`), process kill, updates, registry and environment writes, and SassyMCP's own settings, permissions and tokens. |
+
+`sassymcp generate-token` (the command line) makes a token with all three.
+`sassy_setup_generate_token` (the tool) defaults to `read,write`. If a call is
+refused for a missing scope, the message names the scope and the command to
+run. For a client that signs in through OAuth, tick "Give full access" on the
+approval page to let it use shell. The env token `SASSYMCP_AUTH_TOKEN` and `tokens.json` entries with no
+`scopes` field have full access. `"auth.enforceScopes": false` in
+`config.json` switches the check off. Details: [SECURITY.md](SECURITY.md#token-scopes).
 
 ### The persona questionnaire
 
@@ -394,6 +519,7 @@ SASSYMCP_GROUPS=core,github_quick,android,v020 uv run sassymcp
 | `android` | adb, phone_screen | No |
 | `system` | network_audit, process_manager, security_audit, registry, bluetooth, eventlog, clipboard | No |
 | `v020` | vision, app_launcher, web_inspector, crosslink | No |
+| `browser` | browser | No |
 | `linux` | linux | No |
 
 ## Install
@@ -645,7 +771,7 @@ Each instance gets its own:
 
 - `persona.md` — different profiles per session
 - `config.json` — different runtime config (allowed dirs, blocked commands, etc.)
-- `tokens.json` — different scoped auth tokens
+- `tokens.json` — different auth tokens, each with its own scopes (`read`, `write`, `admin`)
 - `license.json` — separate license activation
 - `audit.log` / `audit.jsonl` — no interleaved writes
 - `crosslink.db` — separate cross-session message queues
@@ -671,6 +797,7 @@ The legacy `personal/autostart-bridge.bat` + `personal/register-autostart.ps1` t
 | `SASSYMCP_LOAD_ALL=1` | Load every tool group |
 | `SASSYMCP_GROUPS=core,android` | Load specific groups |
 | `SASSYMCP_AUTH_TOKEN=xxx` | Bearer token for HTTP auth |
+| `SASSYMCP_DESKTOP=isolated` | Give GUI tools their own desktop (Linux); overrides `desktop.mode` |
 | `SASSYMCP_DEV=1` | Enable live reload (dev mode) |
 | `SASSYMCP_NO_UPDATE_CHECK=1` | Disable the startup update check (no GitHub API call) |
 | `SASSYMCP_HOME=/path/to/dir` | Override the per-user state dir (default `~/.sassymcp`). Required when running multiple instances on one machine. |

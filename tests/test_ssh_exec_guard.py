@@ -64,6 +64,8 @@ BLOCKED = [
     'plink.exe -proxycmd "cmd /c calc" u@h',
     "plink -ProxyCmd whoami u@h",
     "pscp -proxycmd calc a b",
+    # A saved session can carry a local proxy command (2026-12-30).
+    "plink -load mysession",
 ]
 
 # Must keep working — the guard is not allowed to break ordinary ssh use.
@@ -85,7 +87,6 @@ ALLOWED = [
     "ssh user@host 'uptime; echo $(date)'",
     # Legitimate PuTTY use: no local-exec option.
     "plink user@host uptime",
-    "plink -load mysession",
     "plink -ssh -batch user@host uptime",
 ]
 

@@ -8,7 +8,10 @@
 #   1. wrangler kv:namespace create OAUTH_KV   → copy the returned id below
 #   2. Set custom domain on the Worker in Cloudflare dashboard, or use
 #      workers.dev subdomain (set workers_dev = true and drop the route).
-#   3. wrangler secret put PRE_AUTH_SECRET     → the consent-screen password
+#   3. wrangler secret put PRE_AUTH_SECRET     → the consent-screen password.
+#      At least 24 characters (for example `openssl rand -base64 32`); with
+#      a shorter one every route answers 500. Changing it later signs every
+#      client out: all codes and tokens made under the old value are refused.
 #   4. wrangler secret put UPSTREAM_BEARER     → the static token your
 #                                                 sassymcp.exe accepts
 #

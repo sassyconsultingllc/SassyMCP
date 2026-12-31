@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """UIAutomation - UI control with lean output (cross-platform).
 
-IMPORTANT: All text input operations use ctrl-a + backspace to clear
-the field before typing, ensuring clean output every time. Mouse/keyboard
+IMPORTANT: sassy_type_text clears the field with ctrl-a + backspace before
+typing unless clear=False is passed. Mouse/keyboard
 and screenshots go through pyautogui, which works on Windows, macOS, and
 Linux (macOS requires Accessibility + Screen Recording permission for the
 app running SassyMCP).
@@ -15,11 +15,58 @@ AppKit (NSScreen) on macOS, with a pyautogui single-monitor fallback.
 
 import asyncio
 import json
+import shutil
+import subprocess
+import sys
+import time
 from typing import Any
 
-from sassymcp import _platform
+from sassymcp import _desktop, _platform
 from sassymcp.modules._security import is_protected_path as _is_protected_path
 from sassymcp.modules._security import validate_path as _validate_path
+
+
+def _gui():
+    """pyautogui, set up for the desktop in use.
+
+    Its fail-safe raises once the pointer is in a screen corner, so that a
+    person can stop a runaway script by throwing the mouse there. On the
+    isolated desktop nobody holds that mouse: one click at (0, 0) would make
+    every later call fail, with nothing able to move the pointer away.
+    """
+    import pyautogui
+    pyautogui.FAILSAFE = not _desktop.active()
+    return pyautogui
+
+
+def _type(pyautogui, text: str, interval: float) -> str:
+    """Type text, and say what could not be typed. pyautogui presses one key
+    per character and silently skips those with no key on a US layout."""
+    if all(pyautogui.isValidKey(c) for c in text):
+        pyautogui.typewrite(text, interval=interval)
+        return ""
+    xdotool = shutil.which("xdotool") if sys.platform.startswith("linux") else None
+    if xdotool:
+        done = subprocess.run(
+            [xdotool, "type", "--clearmodifiers", "--delay", str(int(max(0.0, interval) * 1000)),
+             "--", text], capture_output=True, text=True, timeout=30 + len(text), check=False)
+        if done.returncode == 0:
+            return ""
+    else:
+        try:
+            import pyperclip
+            before = pyperclip.paste()
+            pyperclip.copy(text)
+            pyautogui.hotkey("command" if _platform.IS_MACOS else "ctrl", "v")
+            time.sleep(0.2)
+            pyperclip.copy(before)
+            return ""
+        except Exception:
+            pass
+    # Neither way worked: type what has a key and report the rest.
+    missed = [c for c in text if not pyautogui.isValidKey(c)]
+    pyautogui.typewrite(text, interval=interval)
+    return "".join(dict.fromkeys(missed))
 
 
 def _get_monitors():
@@ -216,34 +263,65 @@ def register(server):
     def sassy_click(x: int, y: int, button: str = "left", clicks: int = 1) -> str:
         """Click at absolute screen coordinates (works across multiple monitors).
         Use sassy_screen_info to find monitor positions first."""
-        import pyautogui
-        pyautogui.click(x, y, clicks=clicks, button=button)
+        _gui().click(x, y, clicks=clicks, button=button)
         return f"Clicked ({x}, {y}) {button} x{clicks}"
 
     @server.tool()
-    def sassy_type_text(text: str, target_x: int = 0, target_y: int = 0, interval: float = 0.02) -> str:
-        """Type text into a field. Always clears field first with ctrl-a + backspace.
-        If target_x/target_y provided, clicks the field first."""
-        import time
+    def sassy_mouse_move(x: int, y: int, duration: float = 0.0) -> str:
+        """Move the pointer to absolute screen coordinates without clicking (hover)."""
+        _gui().moveTo(x, y, duration=max(0.0, min(duration, 5.0)))
+        return f"Pointer at ({x}, {y})"
 
-        import pyautogui
-        if target_x and target_y:
+    @server.tool()
+    def sassy_scroll(x: int, y: int, amount: int, horizontal: bool = False) -> str:
+        """Turn the mouse wheel at a point. amount > 0 scrolls up (or right), < 0 down (or left)."""
+        gui = _gui()
+        amount = max(-100, min(amount, 100))
+        gui.moveTo(x, y)
+        (gui.hscroll if horizontal else gui.scroll)(amount)
+        return f"Scrolled {amount} {'horizontally ' if horizontal else ''}at ({x}, {y})"
+
+    @server.tool()
+    def sassy_drag(from_x: int, from_y: int, to_x: int, to_y: int,
+                   button: str = "left", duration: float = 0.5) -> str:
+        """Press a mouse button at one point, move to another, and release there."""
+        gui = _gui()
+        gui.moveTo(from_x, from_y)
+        gui.mouseDown(button=button)
+        try:
+            # In steps: apps start a drag only once they see the pointer move.
+            gui.moveTo(to_x, to_y, duration=max(0.2, min(duration, 10.0)))
+        finally:
+            gui.mouseUp(button=button)
+        return f"Dragged ({from_x}, {from_y}) to ({to_x}, {to_y}) with {button}"
+
+    @server.tool()
+    def sassy_type_text(text: str, target_x: int | None = None, target_y: int | None = None,
+                        interval: float = 0.02, clear: bool = True) -> str:
+        """Type text into a field. Clears the field first with ctrl-a + backspace
+        unless clear=False. If target_x/target_y provided, clicks the field first."""
+        pyautogui = _gui()
+        if target_x is not None and target_y is not None:
             pyautogui.click(target_x, target_y)
             time.sleep(0.1)
-        # Always clear field before typing - ensures clean output
-        pyautogui.hotkey("ctrl", "a")
-        time.sleep(0.05)
-        pyautogui.press("backspace")
-        time.sleep(0.05)
-        pyautogui.typewrite(text, interval=interval)
-        return f"Typed {len(text)} chars (field cleared first)"
+        if clear:
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.05)
+            pyautogui.press("backspace")
+            time.sleep(0.05)
+        missed = _type(pyautogui, text, interval)
+        how = "field cleared first" if clear else "added to what was there"
+        if missed:
+            return (f"Typed {len(text) - sum(text.count(c) for c in missed)} of {len(text)} chars "
+                    f"({how}). Could NOT type: {missed!r}. Install xdotool (Linux) or pyperclip "
+                    "to type characters that have no key on a US keyboard.")
+        return f"Typed {len(text)} chars ({how})"
 
     @server.tool()
     def sassy_hotkey(keys: str) -> str:
         """Press keyboard shortcut. Keys separated by +, e.g. ctrl+c."""
-        import pyautogui
         key_list = [k.strip() for k in keys.split("+")]
-        pyautogui.hotkey(*key_list)
+        _gui().hotkey(*key_list)
         return f"Pressed {keys}"
 
     @server.tool()
@@ -275,7 +353,6 @@ def register(server):
             if monitors and monitor < len(monitors):
                 m = monitors[monitor]
                 kwargs["region"] = (m["left"], m["top"], m["width"], m["height"])
-        import pyautogui
-        img = pyautogui.screenshot(**kwargs)
+        img = _desktop.screenshot(**kwargs)
         img.save(path)
         return f"Screenshot saved to {path} ({img.size[0]}x{img.size[1]})"

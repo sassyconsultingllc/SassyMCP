@@ -24,6 +24,76 @@ from sassymcp._atomic import atomic_write_json, atomic_write_text
 
 logger = logging.getLogger("sassymcp.setup")
 
+# Secrets saved through the wizard for this session. Deliberately NOT put in
+# os.environ: an environment variable is inherited by every process the
+# server spawns. The environment is only read, for values the user exported.
+_SESSION_SECRETS: dict[str, str] = {}
+
+
+def get_secret(name: str) -> str:
+    """A wizard-saved secret, else the same-named environment variable."""
+    return _SESSION_SECRETS.get(name) or os.environ.get(name, "")
+
+
+def _save_ssh_password(password: str) -> None:
+    _SESSION_SECRETS["SSH_PASS"] = password
+    # modules/linux.py reads the password through its _env_ssh_pass() hook
+    # on every call; point that hook at the holder so sassy_linux_exec keeps
+    # working without the password ever entering the process environment.
+    try:
+        from sassymcp.modules import linux as _linux
+        _linux._env_ssh_pass = lambda: get_secret("SSH_PASS")
+    except Exception as e:  # linux module optional / not loadable here
+        logger.debug(f"could not route SSH password to linux module: {e}")
+
+
+def _ssh_test_command(
+    client: str, *, windows: bool, host: str = "", user: str = "",
+    key: str = "", session: str = "", password: str = "",
+    sshpass: str | None = None,
+) -> dict[str, Any]:
+    """Build the connection-test command for the platform's ssh client.
+
+    Returns {"argv", "stdin", "env"} or {"error"}. plink and OpenSSH share
+    no flags: `-ssh -batch -load` are plink-only and make OpenSSH exit with
+    a usage error, so each client gets its own argv.
+    """
+    probe = ["echo", "SassyMCP_SSH_OK"]
+    if windows:
+        argv = [client, "-ssh", "-batch"]
+        stdin = None
+        if session:
+            argv += ["-load", session]
+            if host and user:
+                argv.append(f"{user}@{host}")
+            elif host:
+                argv.append(host)
+        else:
+            if key:
+                argv += ["-i", key]
+            elif password:
+                # via stdin so it isn't visible in the process list
+                stdin = (password + "\n").encode("utf-8")
+            argv.append(f"{user}@{host}")
+        return {"argv": argv + probe, "stdin": stdin, "env": None}
+
+    # POSIX OpenSSH. SSH_SESSION is a ~/.ssh/config Host alias (as in linux.py).
+    target = session if (session and not host) else (f"{user}@{host}" if user else host)
+    prefix = [client]
+    if key:
+        prefix += ["-i", key]
+    if password and not key and not session:
+        if not sshpass:
+            return {"error": ("SSH_PASS is set but `sshpass` is not installed. Install it "
+                              "or switch to key auth (key=<path>).")}
+        # SSHPASS goes to this one child only, never into our own environment.
+        return {"argv": [sshpass, "-e", *prefix, "-o", "ConnectTimeout=5", "--", target, *probe],
+                "stdin": None, "env": {**os.environ, "SSHPASS": password}}
+    return {"argv": [*prefix, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                     "--", target, *probe],
+            "stdin": None, "env": None}
+
+
 
 def _register_hooks():
     from sassymcp.modules._hooks import register_hook
@@ -371,14 +441,23 @@ def register(server):
         Creates a secure token and saves it to ~/.sassymcp/tokens.json.
         Use this token in SASSYMCP_AUTH_TOKEN env var or in client config.
 
-        Trust assumption (deliberate, not an oversight): this tool is NOT
-        gated by a confirmation — any MCP client that can call tools can
-        mint bearer tokens, equivalent to the `generate-token` CLI
-        subcommand. Gating it would break legitimate local automation that
-        bootstraps client auth. The flip side: a compromised or
-        prompt-injected model session can create persistent credentials, so
-        treat every minted token like a password and review
-        ~/.sassymcp/tokens.json if a session ever behaves unexpectedly.
+        Scopes are enforced on every tool call:
+          read   any valid token may call read-only tools.
+          write  needed for tools that change things (files, desktop and
+                 browser input, GitHub, devices).
+          admin  needed for sassy_shell, sassy_session_*, sassy_linux_exec,
+                 sassy_launch_exe and the tools that change the server's
+                 own settings, permissions and tokens, including this one.
+        A token made with the default "read,write" cannot run shell
+        commands; pass scopes="read,write,admin" for that.
+
+        Trust assumption (deliberate): there is no confirmation step. A
+        caller with the admin scope (or the local stdio user) can mint
+        tokens with any scopes, equivalent to the `generate-token` CLI
+        subcommand. A compromised or prompt-injected admin session can
+        therefore create persistent credentials, so treat every minted
+        token like a password and review ~/.sassymcp/tokens.json if a
+        session ever behaves unexpectedly.
 
         client_id: identifier for the client (e.g. "claude-desktop", "grok", "cursor")
         scopes: comma-separated permissions (read, write, admin)
@@ -449,7 +528,8 @@ def register(server):
         config = _load_config()
 
         if action == "check":
-            gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GITHUB_PERSONAL_ACCESS_TOKEN")
+            from sassymcp.modules import _github_client
+            gh_token = _github_client.current_token()
             if gh_token:
                 # Validate against GitHub API
                 try:
@@ -512,8 +592,11 @@ def register(server):
             except Exception as e:
                 return {"error": f"Could not validate token: {e}"}
 
-            # Save to process env
-            os.environ["GITHUB_TOKEN"] = token
+            # Hand the token to the GitHub client (which also drops its
+            # cached connection, so a rotated token takes effect now). Not
+            # os.environ: every spawned process would inherit it.
+            from sassymcp.modules import _github_client
+            _github_client.set_token(token)
 
             # Update config
             config["github_configured"] = True
@@ -591,7 +674,7 @@ def register(server):
         if action == "check":
             ssh_host = os.environ.get("SSH_HOST")
             ssh_user = os.environ.get("SSH_USER")
-            ssh_pass = os.environ.get("SSH_PASS")
+            ssh_pass = get_secret("SSH_PASS")
             ssh_key = os.environ.get("SSH_KEY")
             ssh_session = os.environ.get("SSH_SESSION")
             has_auth = bool(ssh_session or ssh_key or ssh_pass)
@@ -639,7 +722,7 @@ def register(server):
             if user:
                 os.environ["SSH_USER"] = user
             if password:
-                os.environ["SSH_PASS"] = password
+                _save_ssh_password(password)
             if key:
                 os.environ["SSH_KEY"] = key
             if session:
@@ -675,7 +758,7 @@ def register(server):
         elif action == "test":
             ssh_host = os.environ.get("SSH_HOST")
             ssh_user = os.environ.get("SSH_USER")
-            ssh_pass = os.environ.get("SSH_PASS")
+            ssh_pass = get_secret("SSH_PASS")
             ssh_key = os.environ.get("SSH_KEY")
             ssh_session = os.environ.get("SSH_SESSION")
             if not (ssh_session or (ssh_host and ssh_user)):
@@ -688,29 +771,25 @@ def register(server):
                 import asyncio as _asyncio
 
                 # Mirror linux._ssh_exec_stream's resolution so the test
-                # validates the same path real calls use. Password goes
-                # via stdin so it isn't visible in the process list.
-                argv: list[str] = [plink, "-ssh", "-batch"]
-                stdin_payload: bytes | None = None
-                if ssh_session:
-                    argv += ["-load", ssh_session]
-                    if ssh_host and ssh_user:
-                        argv.append(f"{ssh_user}@{ssh_host}")
-                    elif ssh_host:
-                        argv.append(ssh_host)
-                else:
-                    if ssh_key:
-                        argv += ["-i", ssh_key]
-                    elif ssh_pass:
-                        stdin_payload = (ssh_pass + "\n").encode("utf-8")
-                    argv.append(f"{ssh_user}@{ssh_host}")
-                argv += ["echo", "SassyMCP_SSH_OK"]
+                # validates the same path real calls use.
+                import shutil as _shutil
+                built = _ssh_test_command(
+                    plink, windows=_platform.IS_WINDOWS,
+                    host=ssh_host or "", user=ssh_user or "", key=ssh_key or "",
+                    session=ssh_session or "", password=ssh_pass or "",
+                    sshpass=None if _platform.IS_WINDOWS else _shutil.which("sshpass"),
+                )
+                if "error" in built:
+                    return {"status": "error", "error": built["error"]}
+                argv = built["argv"]
+                stdin_payload = built["stdin"]
 
                 proc = await _asyncio.create_subprocess_exec(
                     *argv,
                     stdin=_asyncio.subprocess.PIPE if stdin_payload is not None else _asyncio.subprocess.DEVNULL,
                     stdout=_asyncio.subprocess.PIPE,
-                    stderr=_asyncio.subprocess.PIPE)
+                    stderr=_asyncio.subprocess.PIPE,
+                    env=built["env"])
                 if stdin_payload is not None:
                     try:
                         proc.stdin.write(stdin_payload)
@@ -1009,7 +1088,8 @@ def register(server):
         auth_token_env = bool(os.environ.get("SASSYMCP_AUTH_TOKEN"))
 
         # Integration status
-        gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GITHUB_PERSONAL_ACCESS_TOKEN")
+        from sassymcp.modules import _github_client
+        gh_token = _github_client.current_token()
         ssh_host = os.environ.get("SSH_HOST")
 
         status = {

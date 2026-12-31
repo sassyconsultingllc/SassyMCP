@@ -31,6 +31,7 @@ import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -54,7 +55,39 @@ _FRESH_ONLINE = 30.0
 _FRESH_OFFLINE = 8.0
 
 _OLLAMA_ENV = os.environ.get("OLLAMA_URL", "").strip()
-_OLLAMA_BASE = _OLLAMA_ENV.split("/v1/")[0] if _OLLAMA_ENV else "http://127.0.0.1:11434"
+
+
+def _ollama_base(env_value: str) -> str:
+    """Server base URL from OLLAMA_URL, which may carry an OpenAI-style
+    suffix ("/v1", "/v1/", "/v1/chat/completions"). Falls back to the
+    default for anything that is not an http(s) URL with a host."""
+    default = "http://127.0.0.1:11434"
+    if not env_value:
+        return default
+    try:
+        parts = urllib.parse.urlsplit(env_value)
+        parts.port  # noqa: B018 - raises ValueError for a non-numeric port
+    except ValueError:
+        return default
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return default
+    path = parts.path.split("/v1", 1)[0].rstrip("/")
+    return f"{parts.scheme}://{parts.netloc}{path}"
+
+
+def _host_port(base: str) -> tuple[str, int] | None:
+    """(host, port) of a backend base URL, or None when it cannot be parsed."""
+    try:
+        parts = urllib.parse.urlsplit(base)
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname:
+        return None
+    return parts.hostname, port or (443 if parts.scheme == "https" else 80)
+
+
+_OLLAMA_BASE = _ollama_base(_OLLAMA_ENV)
 
 # Loopback inference servers, in discovery order. `chat` is OpenAI-compatible
 # on every one of these, which is why hermes_node speaks that dialect.
@@ -99,10 +132,84 @@ def _tcp_ok(host: str, port: int, timeout: float) -> bool:
         return False
 
 
+def _proxy_for(host: str) -> str | None:
+    """The HTTPS (else HTTP) proxy URL the environment configures for
+    `host`, or None when there is none or NO_PROXY exempts the host."""
+    try:
+        proxies = urllib.request.getproxies()
+        if urllib.request.proxy_bypass(host):
+            return None
+    except Exception:
+        return None
+    return proxies.get("https") or proxies.get("http") or None
+
+
+def _proxy_connect_ok(proxy_url: str, host: str, port: int, timeout: float) -> bool:
+    """Can `host:port` be reached THROUGH the proxy? One CONNECT, no payload.
+
+    On a proxy-only network direct TCP to 1.1.1.1:53 / api.github.com:443
+    is blocked by design, so the direct probes read "offline" while every
+    real tool call (which honours HTTPS_PROXY) works. Fail-open like the
+    rest of this module: only "proxy unreachable" or a gateway error
+    (502/503/504 — the proxy itself could not get out) counts as down; any
+    other answer (200, or a 403/407 policy reply) proves the egress path is
+    alive.
+    """
+    try:
+        parts = urllib.parse.urlsplit(proxy_url if "://" in proxy_url else "http://" + proxy_url)
+        phost = parts.hostname
+        pport = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return False
+    if not phost:
+        return False
+    request = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+    if parts.username:
+        import base64
+        cred = f"{urllib.parse.unquote(parts.username)}:{urllib.parse.unquote(parts.password or '')}"
+        request += "Proxy-Authorization: Basic " + base64.b64encode(cred.encode()).decode("ascii") + "\r\n"
+    request += "\r\n"
+    try:
+        with socket.create_connection((phost, pport), timeout=timeout) as raw:
+            sock = raw
+            if parts.scheme == "https":
+                import ssl
+                sock = ssl.create_default_context().wrap_socket(raw, server_hostname=phost)
+            sock.settimeout(timeout)
+            sock.sendall(request.encode("ascii", "replace"))
+            status_line = b""
+            while b"\n" not in status_line and len(status_line) < 512:
+                chunk = sock.recv(256)
+                if not chunk:
+                    break
+                status_line += chunk
+        fields = status_line.split(None, 2)
+        if len(fields) < 2 or not fields[0].startswith(b"HTTP/"):
+            return False
+        return int(fields[1]) not in (502, 503, 504)
+    except (OSError, ValueError):
+        return False
+
+
 def _probe() -> dict[str, Any]:
     """Blocking probe. Runs on a worker thread, never on the event loop."""
     anchors: dict[str, bool] = {}
     link_up = False
+    # Proxy-configured environment: ask the proxy first. A positive answer
+    # is conclusive (it is the path real requests take); a negative one
+    # falls through to the direct probes.
+    proxy = _proxy_for(_DNS_ANCHOR[0])
+    if proxy:
+        via = _proxy_connect_ok(proxy, _DNS_ANCHOR[0], _DNS_ANCHOR[1], _PROBE_TIMEOUT * 2)
+        anchors[f"proxy->{_DNS_ANCHOR[0]}:{_DNS_ANCHOR[1]}"] = via
+        if via:
+            return {
+                "online": True,
+                "link": "online",
+                "dns": True,
+                "checked_at": time.time(),
+                "anchors": anchors,
+            }
     for host, port in _IP_ANCHORS:
         ok = _tcp_ok(host, port, _PROBE_TIMEOUT)
         anchors[f"{host}:{port}"] = ok
@@ -246,9 +353,8 @@ def local_models(force: bool = False) -> list[dict[str, Any]]:
 
     found: list[dict[str, Any]] = []
     for be in LOCAL_BACKENDS:
-        host_port = be["base"].split("://", 1)[-1]
-        host, _, port = host_port.partition(":")
-        if not _tcp_ok(host, int(port or 80), 0.4):
+        target = _host_port(be["base"])
+        if target is None or not _tcp_ok(target[0], target[1], 0.4):
             continue
         payload = _http_json(be["base"] + be["models"])
         if payload is None:

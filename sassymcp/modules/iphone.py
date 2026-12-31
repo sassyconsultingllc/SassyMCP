@@ -203,6 +203,10 @@ def register(server):
         if not local_path:
             from pathlib import Path
             local_path = str(Path.home() / "iphone_screen.png")
+        from sassymcp.modules.adb import host_path
+        local_path, perr = host_path(local_path, write=True)
+        if perr:
+            return f"Error: {perr}"
         result = await _run("idevicescreenshot", *(sel + [local_path]), timeout=30)
         if result.startswith("Error") or result.startswith("Timed out"):
             return _with_pairing_hint(result)
@@ -308,6 +312,10 @@ def register(server):
             return "Error: ipa_path is required."
         if not ipa_path.lower().endswith(".ipa"):
             return "Error: ipa_path must be an .ipa file."
+        from sassymcp.modules.adb import host_path
+        ipa_path, perr = host_path(ipa_path, write=False)
+        if perr:
+            return f"Error: {perr}"
         if not os.path.isfile(ipa_path):
             return f"Error: ipa_path not found: {ipa_path}"
         sel, derr = await _udid_args(udid)

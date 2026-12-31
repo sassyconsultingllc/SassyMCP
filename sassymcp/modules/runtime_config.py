@@ -76,6 +76,46 @@ _DEFAULTS = {
     # http.liveReload: watch config.json and apply changes without a manual
     # restart (SASSYMCP_NO_CONFIG_WATCH=1 disables the watcher entirely).
     "http.liveReload": True,
+    # ── Separate desktop (sassymcp._desktop, Linux) ───────────────────
+    # desktop.mode: "shared" (GUI tools use the user's own mouse, keyboard
+    #   and screen) or "isolated" (they get a private virtual display).
+    #   SASSYMCP_DESKTOP overrides it. Read once, at startup.
+    "desktop.mode": "shared",
+    # desktop.backend: "auto" (xvnc, then xvfb), "xvnc", "xvfb" or "xephyr".
+    "desktop.backend": "auto",
+    "desktop.size": "1600x900",
+    # desktop.wm: "auto", "none", or a window manager name.
+    "desktop.wm": "auto",
+    # desktop.shareProfile: False gives apps on the separate desktop their
+    #   own settings, cache and runtime folders, so a single-instance app
+    #   cannot hand its window to the copy on the user's real screen.
+    "desktop.shareProfile": False,
+    # ── Browser tools (sassymcp.modules.browser) ──────────────────────
+    # browser.path: Chrome/Chromium/Edge/Brave executable. Empty = detect.
+    "browser.path": "",
+    # browser.profile: name of the browser profile SassyMCP keeps for itself.
+    "browser.profile": "default",
+    # browser.allowPrivate: allow pages on localhost and the LAN.
+    "browser.allowPrivate": False,
+    # browser.idleMinutes: close an unused browser after this long. 0 = never.
+    "browser.idleMinutes": 15,
+    # browser.maxDownloads / maxDownloadMB: per-session download limits.
+    "browser.maxDownloads": 20,
+    "browser.maxDownloadMB": 1024,
+    # ── Sassy Browser link (sassymcp.modules.sbrowser) ────────────────
+    # sbrowser.host / sbrowser.port: where the running Sassy Browser listens.
+    "sbrowser.host": "127.0.0.1",
+    "sbrowser.port": 9998,
+    # sbrowser.tokenFile: the browser's mcp_token.txt. Empty = detect.
+    "sbrowser.tokenFile": "",
+    # sbrowser.allowRemote: connect to an address that is not this computer.
+    # The token is not sent, but the rest crosses the network unencrypted.
+    "sbrowser.allowRemote": False,
+    # ── Token scopes (sassymcp._scopes) ───────────────────────────────
+    # auth.enforceScopes: a token needs `write` for tools that change
+    # things and `admin` for shell, sessions and safety settings. False
+    # restores the old behavior where any valid token could call any tool.
+    "auth.enforceScopes": True,
 }
 
 _config: dict = {}
@@ -205,6 +245,115 @@ def _get_tool_usage_stats() -> dict:
         return {"note": "audit module not loaded"}
 
 
+def _panel_operator_reply(cp, port) -> dict:
+    """Print the tokenized panel URL for the operator; return it tokenless.
+
+    The token goes to the server's console (stderr) only, never into the
+    tool result, the log file or the audit trail.
+    """
+    # panel_info reports the actual bound port when running, else `port`.
+    info = cp.panel_info(port=port)
+    printed = True
+    try:
+        stream = sys.__stderr__ or sys.stderr
+        print(f"SassyMCP Control Panel: {info['url']}", file=stream, flush=True)
+    except Exception:
+        printed = False
+    return {
+        "url": cp.panel_base_url(port=info["port"]),
+        "port": info["port"],
+        "token": "(not shown to MCP sessions)",
+        "note": (
+            ("The tokenized URL was printed on the server console (stderr). "
+             if printed else "The server console could not be written to. ")
+            + f"The token is also stored owner-only in {CONFIG_DIR / 'control_panel.token'}."
+        ),
+    }
+
+
+# Keys an MCP session must not set for itself: each one widens what that
+# same session may do (turn the interceptor off, bind the server to the
+# network, open the control panel, reach the LAN from the browser).
+# sassy_permission asks for confirm='YES' before the same change; a plain
+# sassy_set_config call used to make it with no confirmation at all.
+_SESSION_LOCKED_PREFIXES = ("permission.", "interceptor.", "http.", "panel.", "auth.")
+# The sbrowser.* keys say where the Sassy Browser token is read from and sent
+# to: pointed elsewhere, the token goes to whoever listens there.
+_SESSION_LOCKED_KEYS = frozenset({
+    "browser.allowPrivate",
+    "sbrowser.host", "sbrowser.port", "sbrowser.tokenFile", "sbrowser.allowRemote",
+})
+
+
+def _allowed_dirs_refusal(current: list, new: list) -> str | None:
+    """allowedDirectories may only be narrowed from a session.
+
+    An empty list means "no restriction", so emptying a set list, or
+    adding a directory that is not inside one already allowed, widens
+    what the file tools can reach.
+    """
+    from pathlib import Path
+
+    if not current:
+        return None  # nothing is restricted yet: any list narrows
+    where = (f"Widen it in the Control Panel (sassy_panel) or by editing "
+             f"{CONFIG_FILE}.")
+    if not new:
+        return ("allowedDirectories can only be narrowed through this tool; "
+                f"an empty list removes the restriction. {where}")
+    try:
+        roots = [Path(d).resolve() for d in current]
+        for d in new:
+            r = Path(d).resolve()
+            if not any(r == root or root in r.parents for root in roots):
+                return ("allowedDirectories can only be narrowed through this "
+                        f"tool; '{d}' is outside the current list {current}. "
+                        f"{where}")
+    except (OSError, ValueError) as e:
+        return f"allowedDirectories has a path that cannot be resolved: {e}"
+    return None
+
+
+def _set_config_refusal(key: str, value) -> str | None:
+    """Why sassy_set_config may not write `value` to `key`, else None."""
+    if key.startswith(_SESSION_LOCKED_PREFIXES) or key in _SESSION_LOCKED_KEYS:
+        return (
+            f"'{key}' controls what this MCP session is allowed to do and "
+            "cannot be changed through sassy_set_config. Change it in the "
+            "Control Panel (sassy_panel), with sassy_permission where it "
+            f"applies, with the sassymcp CLI, or by editing {CONFIG_FILE}."
+        )
+    default = _DEFAULTS[key]
+    if isinstance(default, bool):
+        ok = isinstance(value, bool)
+    elif isinstance(default, int):
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif isinstance(default, list):
+        ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+    else:
+        ok = isinstance(value, type(default))
+    if not ok:
+        return (
+            f"'{key}' takes a {type(default).__name__}"
+            f"{' of strings' if isinstance(default, list) else ''}, "
+            f"got {type(value).__name__}"
+        )
+    if key == "allowedDirectories":
+        why = _allowed_dirs_refusal(_config.get(key) or [], value)
+        if why:
+            return why
+    if key == "blockedCommands":
+        current = _config.get(key) or []
+        missing = [c for c in current if c not in value]
+        if missing:
+            return (
+                "blockedCommands can only grow through this tool; the new "
+                f"value drops {missing}. Remove entries in the Control Panel "
+                f"or by editing {CONFIG_FILE}."
+            )
+    return None
+
+
 def register(server):
 
     @server.tool()
@@ -237,8 +386,16 @@ def register(server):
         """Set a runtime config value.
 
         Supported keys: defaultShell, fileReadLineLimit,
-        fileWriteLineLimit, allowedDirectories, blockedCommands.
+        fileWriteLineLimit, allowedDirectories (can be narrowed, never
+        widened or emptied), blockedCommands (entries can be added, never
+        removed), and the desktop.* / browser.* keys other than
+        browser.allowPrivate.
         value: JSON-encoded value (e.g. '"powershell"', '1000', '[]')
+
+        Keys that decide what this session is allowed to do
+        (permission.*, interceptor.*, http.*, panel.*, auth.*,
+        browser.allowPrivate, sbrowser.*) are refused here: change them in the
+        Control Panel, with sassy_permission, or in config.json.
         """
         try:
             parsed = json.loads(value)
@@ -246,6 +403,9 @@ def register(server):
             parsed = value
         if key not in _DEFAULTS:
             return f"Unknown config key: {key}. Valid: {list(_DEFAULTS.keys())}"
+        refusal = _set_config_refusal(key, parsed)
+        if refusal:
+            return f"Refused: {refusal}"
         old = _config.get(key)
         set_val(key, parsed)
         return json.dumps({"key": key, "old": old, "new": parsed})
@@ -275,23 +435,28 @@ def register(server):
                           bypass  — allow all except protected paths
                           ""      — clear the override; derive from the legacy
                                     interceptor.destructiveAction setting
-                        Switching to bypass is privilege escalation: it
-                        disables the destructive-pattern gating for shell
-                        and file tools (only protected paths stay blocked),
-                        so it requires confirm='YES' (exact, case-sensitive).
+                        Any change that loosens the gating (strict ->
+                        confirm -> sandbox -> bypass is least to most
+                        permissive) requires confirm='YES' (exact,
+                        case-sensitive). Moving toward strict does not.
           add_root      add path= to permission.sandboxRoots (the jail);
                         widens the sandbox, so requires confirm='YES'
           remove_root   remove path= from permission.sandboxRoots (shrinks
-                        the jail; no confirmation needed)
+                        the jail; no confirmation needed unless it is the
+                        last root, because the jail then falls back to the
+                        server's working directory)
           add_rule      append rule= (JSON: {"action","tool","path","command"})
                         to permission.rules; first match wins, evaluated before
-                        the mode default. Rules can allow destructive tools,
-                        so this requires confirm='YES'
+                        the mode default. allow and ask rules can let
+                        destructive tools through, so they require
+                        confirm='YES'; a deny rule does not
           clear_rules   remove all rules; requires confirm='YES'
         """
         from sassymcp import policy
 
         _PRIVILEGE_ACTIONS = ("add_root", "add_rule", "clear_rules")
+        # Least to most permissive. A move to a higher rank loosens.
+        _MODE_RANK = {"strict": 0, "confirm": 1, "sandbox": 2, "bypass": 3}
 
         def _status() -> dict:
             return {
@@ -315,7 +480,14 @@ def register(server):
         # Privilege mutations (audit C F1 parity with set_mode=bypass): adding
         # a sandbox root widens the jail, and adding/clearing rules can
         # silently allow destructive tools — all require explicit consent.
-        if action in _PRIVILEGE_ACTIONS and confirm != "YES":
+        _is_deny_rule = False
+        if action == "add_rule":
+            try:
+                _r = json.loads(rule)
+                _is_deny_rule = isinstance(_r, dict) and str(_r.get("action", "")).lower() == "deny"
+            except (json.JSONDecodeError, TypeError):
+                pass
+        if action in _PRIVILEGE_ACTIONS and confirm != "YES" and not _is_deny_rule:
             return (
                 f"Refused: '{action}' is a privilege mutation of the permission "
                 "engine. add_root widens the sandbox jail, and add_rule/"
@@ -338,6 +510,21 @@ def register(server):
                     "destructive operations without further checks. Re-run "
                     "with confirm='YES' to acknowledge this risk."
                 )
+            # Any other move away from strict loosens the gating too.
+            now = policy.current_mode()
+            if m:
+                target = m
+            else:
+                legacy = str(get("interceptor.destructiveAction", "block") or "block")
+                target = "confirm" if legacy.strip().lower() == "confirm" else "strict"
+            if (_MODE_RANK.get(target, 0) > _MODE_RANK.get(now, 0)
+                    and confirm != "YES"):
+                return (
+                    f"Refused: changing the mode from '{now}' to '{target}' "
+                    "loosens the gating of shell and file tools, so it "
+                    "requires confirm='YES' (exact, case-sensitive). Moving "
+                    "toward 'strict' needs no confirmation."
+                )
             set_val("permission.mode", m)
             return json.dumps({"set": "permission.mode", "value": m or "(cleared)",
                                "effective_mode": policy.current_mode()}, indent=2)
@@ -350,7 +537,15 @@ def register(server):
                 if path not in roots:
                     roots.append(path)
             else:
+                had = bool(roots)
                 roots = [r for r in roots if r != path]
+                if had and not roots and confirm != "YES":
+                    return (
+                        "Refused: removing the last sandbox root makes the "
+                        "sandbox fall back to the server's working directory, "
+                        "which can be a wider area. Re-run with confirm='YES' "
+                        "to acknowledge this."
+                    )
             set_val("permission.sandboxRoots", roots)
             return json.dumps({"sandboxRoots": roots,
                                "resolved": [str(r) for r in policy.sandbox_roots()]}, indent=2)
@@ -380,22 +575,22 @@ def register(server):
         """Control the SassyMCP Control Panel — the loopback web UI for the
         permission engine, settings, event log, and classifiers.
 
-        The bearer token is revealed ONLY by the explicit `url` or `rotate`
-        actions. `status` and `start` deliberately return a tokenless URL so
-        the token is not handed to every caller that checks panel health.
+        The bearer token is NEVER returned to the MCP session: with it a
+        session could open the panel API and widen its own permissions.
+        `url` and `rotate` print the tokenized link on the server's own
+        console (stderr) for the operator; every action returns a tokenless
+        URL.
 
         action:
-          status (default) — running state + tokenless URL (never the token)
-          start            — launch the panel and enable it at future startups;
-                             returns a tokenless URL; call action="url" for the
-                             tokenized link to open in a browser
+          status (default) — running state + tokenless URL
+          start            — launch the panel and enable it at future startups
           stop             — shut the panel down and disable auto-start
-          url              — print the tokenized URL (reveals the bearer token;
-                             does not start the panel)
+          url              — print the tokenized URL on the server console
+                             (does not start the panel)
           rotate           — regenerate the panel bearer token, persist it to
-                             the token file, audit-log the rotation, and return
-                             the NEW token (the old token stops working
-                             immediately, no restart needed)
+                             the token file, audit-log the rotation, and print
+                             the new tokenized URL on the server console (the
+                             old token stops working immediately)
 
         The panel binds 127.0.0.1 only and requires the per-install token
         (stored owner-only in ~/.sassymcp/control_panel.token). Send the token
@@ -416,18 +611,17 @@ def register(server):
             if info.get("error"):
                 out["error"] = info["error"]
             else:
-                # tokenless on purpose — the caller must explicitly ask for it
-                out["hint"] = 'call sassy_panel(action="url") for the tokenized URL'
+                out["hint"] = ('call sassy_panel(action="url") to print the '
+                               'tokenized URL on the server console')
             return out
         if action == "stop":
             cp.stop_panel()
             set_val("panel.enabled", False)
             return {"running": cp.is_running(), "note": "auto-start disabled"}
         if action == "url":
-            # panel_info reports the actual bound port when running, else `port`.
-            return cp.panel_info(port=port)
+            return _panel_operator_reply(cp, port)
         if action == "rotate":
-            new_token = cp.rotate_panel_token()
+            cp.rotate_panel_token()
             # the MCP audit wrapper logs the tool call itself; this extra event
             # mirrors the panel-mutation audit entries for settings/rules
             try:
@@ -437,7 +631,7 @@ def register(server):
                               0)
             except Exception:
                 pass
-            return {"rotated": True, **cp.panel_info(port=port)}
+            return {"rotated": True, **_panel_operator_reply(cp, port)}
         # status — tokenless by design (audit C F2); unknown actions also land
         # here, matching the historical fall-through behavior
         return {"running": cp.is_running(),
