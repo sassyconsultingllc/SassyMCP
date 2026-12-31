@@ -1,0 +1,14 @@
+{
+  "name": "sassymcp",
+  "version": "1.21.2",
+  "description": "One MCP server that replaces 75+ — files, shell, GitHub, Android, desktop vision, security and forensics, persistent memory, with smart context-saving tool loading and safe-delete guardrails.",
+  "author": {
+    "name": "Shane Smith / Sassy Consulting LLC",
+    "email": "shane@sassyconsultingllc.com"
+  },
+  "homepage": "https://sassyconsultingllc.com/store",
+  "repository": "https://github.com/sassyconsultingllc/SassyMCP",
+  "license": "Apache-2.0",
+  "keywords": ["mcp", "model-context-protocol", "automation", "android", "github", "security", "desktop"],
+  "mcpServers": "./mcp.json"
+}
